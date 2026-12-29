@@ -14,6 +14,7 @@ import importlib.machinery
 import importlib.metadata
 import importlib.util
 import logging
+import math
 import re
 import sys
 import threading
@@ -110,6 +111,16 @@ class _PluginLoadScope:
             self.contexts.append(ctx)
             return True
 
+    def blocks_discovery_lock(self, lock: object) -> bool:
+        """The joining caller holds the root lock. Only this worker can re-enter its inline loads."""
+        with self.lock:
+            if self.state != "active":
+                return False
+            # The registry may already be locked. Snapshot membership without taking
+            # a manager lock or calling back into the registry.
+            contexts = self.contexts[:1] if threading.current_thread() is self.worker else self.contexts.copy()
+        return any(ctx._manager._discovery_lock is lock for ctx in contexts)
+
     def abandon(self, worker: threading.Thread) -> None:
         # Close every registrar before the first host notification can block or re-enter.
         with self.lock:
@@ -159,7 +170,7 @@ def plugin_load_parent_holds(lock: object) -> bool:
     """A copied thread may start its own load while earlier discovery callers still wait."""
     scope = _active_load()
     while scope is not None:
-        if scope.state == "active" and scope.contexts[0]._manager._discovery_lock is lock:
+        if scope.blocks_discovery_lock(lock):
             return True
         scope = scope.parent
     return False
@@ -180,8 +191,8 @@ def _resolve_plugin_load_timeout() -> float:
         return default
     except Exception:
         return default
-    if timeout < 0:
-        logger.warning("plugins.load_timeout_seconds=%g is negative; using default %gs", timeout, default)
+    if math.isnan(timeout) or timeout < 0:
+        logger.warning("plugins.load_timeout_seconds=%g is invalid; using default %gs", timeout, default)
         return default
     if timeout > _MAX_LOAD_TIMEOUT_SECS:
         logger.warning("plugins.load_timeout_seconds=%g exceeds max %gs; clamping", timeout,
@@ -253,7 +264,13 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
     )
     scope.worker = worker
     worker.start()
-    worker.join(timeout)
+    try:
+        worker.join(timeout)
+    except BaseException:
+        # A failed or interrupted wait can leave register() running after the
+        # caller starts failure cleanup. Close registration before propagating.
+        scope.abandon(worker)
+        raise
     if worker.is_alive():
         scope.abandon(worker)
         raise PluginLoadTimeout(f"load timed out after {timeout:g}s (import + register() never returned)")
