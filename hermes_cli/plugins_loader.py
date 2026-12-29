@@ -19,10 +19,10 @@ import sys
 import threading
 import types
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Mapping, Optional, Union
 
 from home_retirement import per_home
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
@@ -92,7 +92,25 @@ class _PluginLoadScope:
     """Copied contexts share the deadline only for the lifetime of the outer load."""
 
     contexts: list[PluginContext]
-    active: bool = True
+    state: Literal["active", "abandoned", "finished"] = "active"
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def enter_nested(self, ctx: PluginContext) -> bool:
+        # A copied context from a successful load may start a new deadline.
+        # A timed-out one must never grant itself a fresh deadline.
+        with self.lock:
+            if self.state == "abandoned":
+                raise PluginLoadTimeout("outer plugin load was abandoned")
+            if self.state == "finished":
+                return False
+            self.contexts.append(ctx)
+            return True
+
+    def abandon(self) -> tuple[PluginContext, ...]:
+        # Freeze membership before notifying hosts. Callbacks may re-enter the loader.
+        with self.lock:
+            self.state = "abandoned"
+            return tuple(self.contexts)
 
 
 _IN_PLUGIN_LOAD: contextvars.ContextVar[Optional[_PluginLoadScope]] = contextvars.ContextVar(
@@ -106,7 +124,7 @@ class PluginLoadTimeout(Exception):
 
 def _active_load() -> Optional[_PluginLoadScope]:
     scope = _IN_PLUGIN_LOAD.get()
-    return scope if scope is not None and scope.active else None
+    return scope if scope is not None and scope.state == "active" else None
 
 
 def in_plugin_load_worker() -> bool:
@@ -118,7 +136,8 @@ def in_plugin_discovery() -> bool:
     """Discovery owners and workers joined by those owners cannot wait for a YAML writer."""
     # By thread as well: a plugin host builds its base context from an empty one, which hides _IN_PLUGIN_LOAD.
     load = getattr(_discovery, "load", None)
-    return getattr(_discovery, "depth", 0) > 0 or in_plugin_load_worker() or (load is not None and load.active)
+    return getattr(_discovery, "depth", 0) > 0 or in_plugin_load_worker() or (
+        load is not None and load.state == "active")
 
 
 def plugin_load_parent_holds(lock: object) -> bool:
@@ -175,13 +194,18 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
     reason and disposes whatever was registered before the hang.
     """
     # Re-entrant load on our own deadline worker: run inline; the outer deadline covers it.
-    outer_scope = _active_load()
-    if outer_scope is not None:
-        outer_scope.contexts.append(ctx)
+    outer_scope = _IN_PLUGIN_LOAD.get()
+    if outer_scope is not None and outer_scope.enter_nested(ctx):
         try:
-            return fn()
+            result = fn()
         finally:
-            outer_scope.contexts.remove(ctx)
+            with outer_scope.lock:
+                outer_scope.contexts.remove(ctx)
+                abandoned = outer_scope.state == "abandoned"
+        if abandoned:
+            # Returning success would publish staged registrations after the deadline.
+            raise PluginLoadTimeout("outer plugin load was abandoned")
+        return result
     timeout = _resolve_plugin_load_timeout()
     if timeout <= 0:
         return fn()
@@ -200,7 +224,9 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
             failure.append(exc)
         finally:
             # reset() alone cannot invalidate a context copied by register() for later use.
-            scope.active = False
+            with scope.lock:
+                if scope.state == "active":
+                    scope.state = "finished"
             _IN_PLUGIN_LOAD.reset(token)
 
     worker = threading.Thread(
@@ -209,7 +235,7 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
-        for loaded_ctx in scope.contexts:
+        for loaded_ctx in scope.abandon():
             loaded_ctx._abandon_load()
         with _ABANDONED_LOADERS_LOCK:
             _ABANDONED_LOADERS.append(worker)
