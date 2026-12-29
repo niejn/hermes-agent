@@ -133,3 +133,90 @@ def test_host_notification_failure_preserves_timeout_cleanup(tmp_path, monkeypat
         release.set()
         if workers:
             workers[0].join(5)
+
+
+def test_mixed_load_defers_reentry_until_the_middle_manager_can_run(tmp_path, monkeypatch):
+    from agent.memory_provider import spawn_context_thread
+    from gateway.platform_registry import PlatformRegistry
+    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(plugins_loader, "_resolve_plugin_load_timeout", lambda: 10)
+    registry = PlatformRegistry()
+    calls, results = [], []
+
+    def context(name):
+        manager = PluginManager(scope_key=str(tmp_path / name))
+        return PluginContext(PluginManifest(name=name, key=name, source="user"), manager)
+
+    outer, middle, child = (context(name) for name in ("outer", "middle", "child"))
+    middle_lock = middle._manager._discovery_lock
+
+    def deferred():
+        calls.append(threading.current_thread())
+
+    deferred.runs_under = middle_lock
+    registry.register_deferred("adapter", deferred)
+
+    def load(ctx, fn):
+        with ctx._manager._discovery_lock:
+            return plugins_loader.run_with_load_deadline(ctx.plugin_id, ctx, fn)
+
+    def nested():
+        # The child cannot take the middle lock while its owner waits for this thread.
+        thread = spawn_context_thread(lambda: results.append(load(child, lambda: registry.get("adapter"))),
+                                      name="child-discovery")
+        thread.start()
+        thread.join(3)
+        assert not thread.is_alive(), "child waited for the synchronous middle load"
+        assert results == [None] and not calls
+        # The middle load itself can re-enter its own lock and finish the pending work.
+        registry.get("adapter")
+        assert calls == [threading.current_thread()]
+
+    load(outer, lambda: load(middle, nested))
+
+
+@pytest.mark.parametrize("value, expected", [
+    (float("nan"), 10), ("NaN", 10), ("invalid", 10), (-1, 10),
+    (float("-inf"), 10), (float("inf"), 600), (0, 0), (2.5, 2.5),
+])
+def test_plugin_timeout_is_valid_before_starting_a_worker(monkeypatch, value, expected):
+    from hermes_cli import config
+
+    monkeypatch.setattr(config, "load_config_readonly", lambda: {"plugins": {"load_timeout_seconds": value}})
+    assert plugins_loader._resolve_plugin_load_timeout() == expected
+
+
+def test_interrupted_join_blocks_late_registration(tmp_path, monkeypatch):
+    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(plugins_loader, "_resolve_plugin_load_timeout", lambda: 10)
+    manager = PluginManager()
+    ctx = PluginContext(PluginManifest(name="late", key="late", source="user"), manager)
+    release, entered = threading.Event(), threading.Event()
+    workers = []
+    join = threading.Thread.join
+
+    def register():
+        workers.append(threading.current_thread())
+        entered.set()
+        release.wait(15)
+        ctx.register_hook("post_tool_call", lambda **kw: None)
+
+    def interrupted(thread, timeout=None):
+        if entered.wait(5) and thread is workers[0]:
+            raise InterruptedError("wait interrupted")
+        return join(thread, timeout)
+
+    try:
+        with monkeypatch.context() as patch, pytest.raises(InterruptedError, match="wait interrupted"):
+            patch.setattr(threading.Thread, "join", interrupted)
+            plugins_loader.run_with_load_deadline("late", ctx, register)
+    finally:
+        release.set()
+        if workers:
+            workers[0].join(5)
+    assert workers and not workers[0].is_alive()
+    assert not manager._hooks.get("post_tool_call")
