@@ -46,6 +46,67 @@ def register(ctx):
         manager._plugin_host().shutdown()
 
 
+def test_hosted_engine_only_promotes_a_working_revision(tmp_path, monkeypatch):
+    """The host must notice same-stat edits, keep old proxies alive, and reject a broken factory."""
+    home = _home_with_plugins(tmp_path, monkeypatch, {"engine": """
+from pathlib import Path
+from uuid import uuid4
+from agent.context_engine import ContextEngine
+from .words import WORD
+
+IDENTITY = uuid4().hex
+class Engine(ContextEngine):
+    def __init__(self):
+        if WORD == 'bad':
+            raise ValueError('broken revision')
+    @property
+    def name(self): return f"{WORD}:{IDENTITY}"
+    def update_from_response(self, usage): pass
+    def should_compress(self, prompt_tokens=None): return False
+    def compress(self, messages, *args, **kwargs): return messages
+
+def register(ctx):
+    ctx.register_context_engine(Engine())
+    if WORD == 'err':
+        ctx.on_unload(lambda: Path(__file__).with_name('discarded').touch())
+        raise RuntimeError('failed after registration')
+"""})
+    box = home / "plugins" / "engine"
+    host = plugins_mod.get_plugin_manager()._plugin_host()
+
+    def publish(word):
+        path = box / "words.py"
+        path.write_text(f"WORD = {word!r}\n", encoding="utf-8")
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+
+    def load():
+        return host.load_instance(box, module_name="_hermes_user_context_engine.engine",
+                                  capture="register_context_engine", base_ref="agent.context_engine:ContextEngine")
+
+    try:
+        publish("one")
+        first = load()
+        original = first.name
+        assert original.startswith("one:") and load().name == original
+        publish("two")
+        current = load().name
+        assert current.startswith("two:") and first.name == original
+        publish("bad")
+        assert load().name == current
+        publish("err")
+        assert load().name == current and (box / "discarded").exists()
+        publish("new")
+        newest = load()
+        identity = newest.name
+        assert identity.startswith("new:")
+        assert first.name == original
+        host._unload("register_context_engine:engine")
+        reactivated = load()
+        assert reactivated.name.startswith("new:") and reactivated.name != identity
+    finally:
+        host.shutdown()
+
+
 PLATFORM_PLUGIN = '''
 def register(ctx):
     ctx.register_platform("x", "X", adapter_factory=lambda cfg: None, check_fn=lambda: True)
