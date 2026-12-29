@@ -1,0 +1,177 @@
+"""Committed plugin updates replace their own tools without disturbing other live registrations."""
+
+import gc
+import json
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import plugins
+from hermes_cli.plugins_revision import activate_published, reconcile_publications
+from pm.store import tree_digest
+from tools.registry import registry
+
+
+def _publish(root: Path, name: str, version: int, extra: str = "", options: str = "") -> None:
+    directory = root / name
+    directory.mkdir(exist_ok=True)
+    (directory / "plugin.yaml").write_text(f"name: {name}\nversion: '1.{version}'\n", encoding="utf-8")
+    (directory / "lazy.py").write_text(f"VALUE = {version}\n", encoding="utf-8")
+    (directory / "__init__.py").write_text(
+        "handles = []\n"
+        "def handler(args):\n"
+        "    from .lazy import VALUE\n"
+        "    return VALUE\n"
+        "def register(ctx):\n"
+        f"    for name in ('{name}_one', '{name}_two'):\n"
+        f"        handles.append(ctx.register_tool(name, '{name}', {{'name': name}}, handler{options}))\n"
+        + extra, encoding="utf-8",
+    )
+    index = root / ".install-metadata.json"
+    records = json.loads(index.read_bytes()) if index.exists() else {}
+    records[name] = {"generation": version, "published_digest": tree_digest(directory)}
+    index.write_text(json.dumps(records), encoding="utf-8")
+
+
+@pytest.fixture
+def active(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    root = home / "plugins"
+    root.mkdir(parents=True)
+    (home / "config.yaml").write_text(
+        "plugins:\n  enabled: [reload_alpha, reload_beta]\n  isolation: in_process\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(plugins, "get_bundled_plugins_dir", lambda: tmp_path / "empty")
+    monkeypatch.setattr(plugins.PluginManager, "_scan_entry_points", lambda self: [])
+    for name in ("reload_alpha", "reload_beta"):
+        _publish(root, name, 1)
+    manager = plugins.PluginManager()
+    try:
+        manager.discover_and_load()
+        assert registry.get_entry("reload_alpha_one").handler({}) == 1
+        yield manager, root
+    finally:
+        manager.unload()
+
+
+def test_reload_only_committed_tool_set(active):
+    manager, root = active
+    old = registry.get_entry("reload_alpha_one")
+    untouched = registry.get_entry("reload_beta_one")
+    observed = []
+    manager.on_plugins_reloaded(observed.append)
+    assert manager.can_reload_tools("reload_alpha")
+    assert not manager.can_reload_tools("not_installed")
+    _publish(root, "reload_alpha", 2)
+    assert manager.reload_changed_plugins({"reload_alpha"}) == {"reload_alpha"}
+    assert observed == [["reload_alpha"]]
+    assert old.handler({}) == 1
+    assert registry.get_entry("reload_alpha_one").handler({}) == 2
+    assert registry.get_entry("reload_alpha_two").handler({}) == 2
+    assert registry.get_entry("reload_beta_one") is untouched
+    assert manager.reload_changed_plugins({"reload_alpha"}) == set()
+    _publish(root, "reload_alpha", 3)
+    assert manager.reload_changed_plugins({"reload_alpha"}) == {"reload_alpha"}
+    assert registry.get_entry("reload_alpha_one").handler({}) == 3
+    manager.unload("reload_alpha")
+    assert registry.get_entry("reload_alpha_one") is None
+
+
+@pytest.mark.parametrize("extra", [
+    "    raise RuntimeError('broken candidate')\n",
+    "    ctx.register_hook('pre_tool_call', lambda **kw: None)\n",
+    "    ctx.register_tool('unapproved_tool', 'reload_alpha', {}, lambda args: 3)\n",
+])
+def test_rejected_reload_keeps_the_live_registrations(active, extra):
+    manager, root = active
+    old = registry.get_entry("reload_alpha_one")
+    _publish(root, "reload_alpha", 2, extra)
+    assert manager.reload_changed_plugins({"reload_alpha"}) == set()
+    assert registry.get_entry("reload_alpha_one") is old
+    assert registry.get_entry("unapproved_tool") is None
+    assert not manager.has_hook("pre_tool_call")
+    _publish(root, "reload_alpha", 3)
+    (root / "reload_alpha" / "__init__.py").write_text(
+        "from pathlib import Path\nPath(__file__).with_name('executed').touch()\n", encoding="utf-8")
+    assert manager.reload_changed_plugins({"reload_alpha"}) == set()
+    assert registry.get_entry("reload_alpha_one") is old
+    assert not (root / "reload_alpha" / "executed").exists()
+
+
+def test_audit_recovers_an_update_before_its_first_tick_and_only_reloads_changed_tools(active):
+    manager, root = active
+    observed = []
+    manager.on_plugins_reloaded(observed.append)
+    beta = registry.get_entry("reload_beta_one")
+    _publish(root, "reload_alpha", 2)
+    reconcile_publications(manager, audit=True)
+    alpha = registry.get_entry("reload_alpha_one")
+    assert alpha.handler({}) == 2
+    assert registry.get_entry("reload_beta_one") is beta
+
+    _publish(root, "reload_beta", 2)
+    reconcile_publications(manager, audit=False)
+    assert registry.get_entry("reload_beta_one").handler({}) == 2
+    assert registry.get_entry("reload_alpha_one") is alpha
+    reconcile_publications(manager, audit=True)
+    assert observed == [["reload_alpha"], ["reload_beta"]]
+
+
+def test_failed_publication_is_not_a_request_for_full_discovery(active):
+    manager, root = active
+    previous = registry.get_entry("reload_alpha_one")
+    _publish(root, "reload_alpha", 2, "    raise RuntimeError('startup failed')\n")
+    assert activate_published(manager, "reload_alpha") is False
+    assert registry.get_entry("reload_alpha_one") is previous
+    assert previous.handler({}) == 1
+
+
+@pytest.mark.parametrize("options", [
+    ", requires_env=['NEW_SECRET']", ", default_platforms=('telegram',)", ", is_async=True",
+    ", description='changed'", ", check_fn=lambda: True",
+    ", strict_args=True", ", validate_args=lambda args: None",
+])
+def test_new_calling_or_availability_contract_requires_fresh_activation(active, options):
+    manager, root = active
+    old = registry.get_entry("reload_alpha_one")
+    _publish(root, "reload_alpha", 2, options=options)
+    assert manager.reload_changed_plugins({"reload_alpha"}) == set()
+    assert registry.get_entry("reload_alpha_one") is old
+
+
+def test_parallel_activation_runs_register_only_once(active, tmp_path):
+    manager, root = active
+    calls = tmp_path / "calls"
+    _publish(root, "reload_alpha", 2,
+             f"    with open({str(calls)!r}, 'a') as f:\n        f.write('registered\\n')\n")
+    barrier = threading.Barrier(4)
+
+    def activate():
+        barrier.wait(timeout=10)
+        return activate_published(manager, "reload_alpha")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(lambda _: activate(), range(4)))
+    assert calls.read_text().splitlines() == ["registered"]
+
+
+def test_hundred_updates_keep_only_live_handlers_and_their_lazy_imports(active):
+    manager, root = active
+    held = None
+    names = []
+    for generation in range(2, 102):
+        _publish(root, "reload_alpha", generation)
+        assert manager.reload_changed_plugins({"reload_alpha"}) == {"reload_alpha"}
+        names.append(manager._plugins["reload_alpha"].module.__name__)
+        if generation == 2:
+            held = registry.get_entry("reload_alpha_one").handler
+    gc.collect()
+    assert held({}) == 2
+    assert set(names).intersection(sys.modules) == {names[0], names[-1]}
+    del held
+    gc.collect()
+    assert set(names).intersection(sys.modules) == {names[-1]}
+    assert registry.get_entry("reload_alpha_one").handler({}) == 101

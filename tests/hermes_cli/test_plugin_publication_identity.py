@@ -1,0 +1,125 @@
+"""The first activation has the same isolation guarantees as every later generation."""
+
+import base64
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import plugins
+from hermes_cli.plugins_revision import published_sources
+from hermes_cli.plugins_revision import activate_published, reconcile_publications
+from pm.store import tree_digest
+from tools.registry import registry
+
+
+def _publish(root: Path, name: str, version: int, extra: str = "", *, requires: str = "") -> None:
+    directory = root / name
+    directory.mkdir(exist_ok=True)
+    (directory / "plugin.yaml").write_text(f"name: {name}\nversion: '1.{version}'\n", encoding="utf-8")
+    (directory / "helper.py").write_text(f"VERSION = {version}\n")
+    (directory / "__init__.py").write_text(
+        "def handler(args):\n    from .helper import VERSION\n    return VERSION\n"
+        "def register(ctx):\n"
+        f"    for name in ('{name}_one', '{name}_two'):\n"
+        f"        ctx.register_tool(name, '{name}', {{'name': name}}, handler{requires})\n"
+        + extra, encoding="utf-8",
+    )
+    index = root / ".install-metadata.json"
+    records = json.loads(index.read_bytes()) if index.exists() else {}
+    records[name] = {"generation": version, "published_digest": tree_digest(directory)}
+    index.write_text(json.dumps(records), encoding="utf-8")
+
+
+@pytest.fixture
+def active(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    root = home / "plugins"
+    root.mkdir(parents=True)
+    (home / "config.yaml").write_text(
+        "plugins:\n  enabled: [reload_alpha, reload_beta]\n  isolation: in_process\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(plugins, "get_bundled_plugins_dir", lambda: tmp_path / "empty")
+    monkeypatch.setattr(plugins.PluginManager, "_scan_entry_points", lambda self: [])
+    for name in ("reload_alpha", "reload_beta"):
+        _publish(root, name, 1)
+    manager = plugins.PluginManager()
+    try:
+        manager.discover_and_load()
+        assert registry.get_entry("reload_alpha_one")
+        yield manager, root
+    finally:
+        manager.unload()
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_first_generation_lazy_import(active, broken):
+    manager, root = active
+    previous = registry.get_entry("reload_alpha_one")
+    extra = "    raise RuntimeError('broken candidate')\n" if broken else ""
+    _publish(root, "reload_alpha", 2, extra)
+    assert bool(manager.reload_changed_plugins({"reload_alpha"})) != broken
+    assert previous.handler({}) == 1
+    assert registry.get_entry("reload_alpha_one").handler({}) == (1 if broken else 2)
+
+
+def test_manifest_only_update(active):
+    manager, root = active
+    directory = root / "reload_alpha"
+    (directory / "plugin.yaml").write_text("name: reload_alpha\nversion: '1.2'\n")
+    index = root / ".install-metadata.json"
+    records = json.loads(index.read_bytes())
+    records["reload_alpha"] = {"generation": 2, "published_digest": tree_digest(directory)}
+    index.write_text(json.dumps(records))
+    reconcile_publications(manager, audit=True)
+    assert activate_published(manager, "reload_alpha")
+    assert manager._plugins["reload_alpha"].manifest.version == "1.2"
+
+
+def test_reject_changed_env(active):
+    manager, root = active
+    _publish(root, "reload_alpha", 2, requires=", requires_env=['SPECIAL_KEY']")
+    assert manager.reload_changed_plugins({"reload_alpha"}) == set()
+    assert registry.get_entry("reload_alpha_one").handler({}) == 1
+
+
+def test_archive_and_discarded_cache_use_the_same_generation(tmp_path):
+    _publish(tmp_path, "example", 1)
+    root = tmp_path / "example"
+    contents = {p.name: p.read_bytes() for p in root.glob("*.py")}
+    version = (1, tree_digest(root))
+    archive = root / "__pycache__" / "hermes-sources.json"
+    archive.parent.mkdir()
+    archive.write_text(json.dumps({k: base64.b64encode(v).decode() for k, v in contents.items()}))
+    record = {"source_archive": hashlib.sha256(archive.read_bytes()).hexdigest()}
+    assert published_sources(root, record, version) == contents
+    archive.write_text("{}")
+    assert published_sources(root, record, version) == contents
+    archive.unlink()
+    assert published_sources(root, record, version) == contents
+    (root / "helper.py").write_text("VERSION = 2")
+    with pytest.raises(ImportError):
+        published_sources(root, record, version)
+
+
+def test_first_install_waits_for_commit_even_without_an_index(tmp_path, monkeypatch):
+    from pm import paths
+    from pm.environments import install_state_dir
+
+    home = tmp_path / "home"
+    root = home / "plugins"
+    root.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(plugins, "get_bundled_plugins_dir", lambda: tmp_path / "empty")
+    monkeypatch.setattr(plugins.PluginManager, "_scan_entry_points", lambda self: [])
+    _publish(root, "reload_alpha", 1)
+    (root / ".install-metadata.json").unlink()
+    state = install_state_dir(paths.repo_root())
+    assert state.is_relative_to(home)
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "publication.json").write_text("{}")
+    manager = plugins.PluginManager()
+    with pytest.raises(BlockingIOError):
+        manager.discover_and_load()
+    assert registry.get_entry("reload_alpha_one") is None
