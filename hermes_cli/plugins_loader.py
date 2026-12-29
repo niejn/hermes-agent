@@ -89,9 +89,11 @@ class DiscoveryLock:
 
 @dataclass
 class _PluginLoadScope:
-    """Copied contexts share the deadline only for the lifetime of the outer load."""
+    """Only synchronous calls on the deadline worker share its timeout."""
 
     contexts: list[PluginContext]
+    parent: _PluginLoadScope | None
+    worker: threading.Thread = field(init=False, repr=False)
     state: Literal["active", "abandoned", "finished"] = "active"
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -101,7 +103,9 @@ class _PluginLoadScope:
         with self.lock:
             if self.state == "abandoned":
                 raise PluginLoadTimeout("outer plugin load was abandoned")
-            if self.state == "finished":
+            # A copied context can outlive the worker. Its own caller must enforce
+            # the bound profile's timeout even if the outer load is still running.
+            if self.state == "finished" or threading.current_thread() is not self.worker:
                 return False
             self.contexts.append(ctx)
             return True
@@ -152,9 +156,13 @@ def in_plugin_discovery() -> bool:
 
 
 def plugin_load_parent_holds(lock: object) -> bool:
-    """Nested loads run inline, so only the outer worker's parent is waiting in join()."""
+    """A copied thread may start its own load while earlier discovery callers still wait."""
     scope = _active_load()
-    return scope is not None and scope.contexts[0]._manager._discovery_lock is lock
+    while scope is not None:
+        if scope.state == "active" and scope.contexts[0]._manager._discovery_lock is lock:
+            return True
+        scope = scope.parent
+    return False
 
 
 def _resolve_plugin_load_timeout() -> float:
@@ -224,7 +232,7 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
     outcome: list[Any] = []
     failure: list[BaseException] = []
 
-    scope = _PluginLoadScope([ctx])
+    scope = _PluginLoadScope([ctx], parent=_active_load())
 
     def _worker() -> None:
         _discovery.load = scope
@@ -243,6 +251,7 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
     worker = threading.Thread(
         target=contextvars.copy_context().run, args=(_worker,), name=f"{_LOADER_THREAD_PREFIX}{plugin_key}", daemon=True,
     )
+    scope.worker = worker
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
