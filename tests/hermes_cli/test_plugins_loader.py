@@ -220,3 +220,79 @@ def test_interrupted_join_blocks_late_registration(tmp_path, monkeypatch):
             workers[0].join(5)
     assert workers and not workers[0].is_alive()
     assert not manager._hooks.get("post_tool_call")
+
+
+def test_deadline_capacity_reserves_before_start_and_reclaims_after_exit(tmp_path, monkeypatch):
+    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 2)
+    monkeypatch.setattr(plugins_loader, "_resolve_plugin_load_timeout", lambda: 2)
+    manager = PluginManager()
+    run = plugins_loader.run_with_load_deadline
+    entered = threading.Barrier(3)
+    release = threading.Event()
+    workers, errors = [], []
+
+    def context(name):
+        return PluginContext(PluginManifest(name=name, key=name, source="user"), manager)
+
+    def block():
+        workers.append(threading.current_thread())
+        entered.wait(8)
+        release.wait(20)
+
+    def submit(name):
+        try:
+            run(name, context(name), lambda: run("nested", context("nested"), block))
+        except plugins_loader.PluginLoadTimeout as exc:
+            errors.append(str(exc))
+
+    callers = [threading.Thread(target=submit, args=(name,), daemon=True) for name in ("a", "b")]
+    try:
+        for caller in callers:
+            caller.start()
+        entered.wait(8)  # Both workers run together and synchronous nesting needs no third slot.
+        with pytest.raises(plugins_loader.PluginLoadTimeout, match="slots occupied"):
+            run("overflow", context("overflow"), lambda: pytest.fail("started above capacity"))
+        for caller in callers:
+            caller.join(8)
+        assert len(errors) == 2 and all("load timed out" in error for error in errors)
+        with pytest.raises(plugins_loader.PluginLoadTimeout, match="2 timed out"):
+            run("late", context("late"), lambda: pytest.fail("reused a live abandoned slot"))
+    finally:
+        release.set()
+        for thread in callers + workers:
+            thread.join(5)
+    assert run("recovered", context("recovered"), lambda: "ok") == "ok"
+
+
+def test_deadline_capacity_recovers_from_start_and_plugin_errors(monkeypatch):
+    run = plugins_loader.run_with_load_deadline
+    monkeypatch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 1)
+    monkeypatch.setattr(plugins_loader, "_resolve_plugin_load_timeout", lambda: 5)
+
+    original_start = threading.Thread.start
+    pending = []
+    executed = threading.Event()
+
+    def fail_start(thread):
+        pending.append(thread)
+        patch.setattr(threading.Thread, "start", original_start)
+        with pytest.raises(plugins_loader.PluginLoadTimeout, match="1 loading, 0 timed out"):
+            run("concurrent", object(), lambda: pytest.fail("lost a pending reservation"))
+        raise RuntimeError("cannot start worker")
+
+    def fail_plugin():
+        raise ValueError("plugin failed")
+
+    with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="cannot start worker"):
+        patch.setattr(threading.Thread, "start", fail_start)
+        run("start", object(), executed.set)
+    # Simulate a native thread reaching its target after start() was interrupted.
+    pending[0].start()
+    pending[0].join(5)
+    assert not pending[0].is_alive() and not executed.is_set()
+    with pytest.raises(ValueError, match="plugin failed"):
+        run("plugin", object(), fail_plugin)
+    assert run("recovered", object(), lambda: "ok") == "ok"

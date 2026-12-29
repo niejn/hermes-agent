@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Literal, Mapping, Optional, Union
 
 from home_retirement import per_home
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
@@ -45,11 +45,13 @@ _BARE_MODULE_SCOPE: dict[str, str] = {}  # bare module name -> owning scope_key
 # Per-plugin deadline on import + register(): ``plugins.load_timeout_seconds`` (default 10s, 0 disables,
 # clamped to the max). A plugin that never returns is skipped with a named reason and loading moves on
 # (#108139). Python cannot kill a thread, so the worker is abandoned as a daemon; the cap bounds how many
-# abandoned loaders one process may accumulate (#98382) — past it, further loads are refused, not run inline.
+# abandoned loaders one process may accumulate (#98382). Every deadline worker can time out, so
+# reserve its place before launch. Inline loads and synchronous nesting need no extra worker.
 _LOAD_TIMEOUT_SECS = 10.0
 _MAX_LOAD_TIMEOUT_SECS = 600.0
 _MAX_ABANDONED_LOADERS = 8
 _LOADER_THREAD_PREFIX = "plugin-load:"  # names each deadline-bounded load worker; the re-arm guard matches it
+_RESERVED_LOADERS: set[threading.Thread] = set()
 _ABANDONED_LOADERS: list[threading.Thread] = []
 _ABANDONED_LOADERS_LOCK = threading.Lock()
 # Guards creating a manager's plugin host, so concurrent first callers share one host process.
@@ -129,6 +131,8 @@ class _PluginLoadScope:
             for ctx in contexts:
                 ctx._load_abandoned = True
         with _ABANDONED_LOADERS_LOCK:
+            # Transfer the reservation before host callbacks can re-enter discovery.
+            _RESERVED_LOADERS.discard(worker)
             _ABANDONED_LOADERS.append(worker)
 
         # A failed notification must neither skip another host nor mask PluginLoadTimeout.
@@ -145,7 +149,7 @@ _IN_PLUGIN_LOAD: contextvars.ContextVar[Optional[_PluginLoadScope]] = contextvar
 
 
 class PluginLoadTimeout(Exception):
-    """Raised on the loading thread when a plugin's import + ``register()`` overran its deadline."""
+    """The deadline expired or no deadline worker was available."""
 
 
 def _active_load() -> Optional[_PluginLoadScope]:
@@ -201,18 +205,24 @@ def _resolve_plugin_load_timeout() -> float:
     return timeout
 
 
-def _reserve_abandoned_loader_slot() -> None:
-    """Drop finished abandoned loaders; refuse the load once the live cap is reached. Refusing beats
-    loading inline: at the cap the process already holds several hung loaders, so an inline load is the
-    exact startup hang this deadline exists to prevent."""
+@contextmanager
+def _reserve_loader_slot(worker: threading.Thread) -> Iterator[None]:
+    """Refuse immediately at capacity. A caller may hold a discovery lock needed by a worker."""
     with _ABANDONED_LOADERS_LOCK:
+        # Only abandoned workers can be pruned by liveness. A reservation may still be starting.
         _ABANDONED_LOADERS[:] = [t for t in _ABANDONED_LOADERS if t.is_alive()]
-        if len(_ABANDONED_LOADERS) < _MAX_ABANDONED_LOADERS:
-            return
-    raise PluginLoadTimeout(
-        f"not loaded: {_MAX_ABANDONED_LOADERS} abandoned plugin loader thread(s) are still running "
-        f"(plugins.load_timeout_seconds); restart Hermes to retry"
-    )
+        loading, timed_out = len(_RESERVED_LOADERS), len(_ABANDONED_LOADERS)
+        if loading + timed_out >= _MAX_ABANDONED_LOADERS:
+            raise PluginLoadTimeout(
+                f"not loaded: {_MAX_ABANDONED_LOADERS} plugin loader slots occupied "
+                f"({loading} loading, {timed_out} timed out); retry after a worker exits"
+            )
+        _RESERVED_LOADERS.add(worker)
+    try:
+        yield
+    finally:
+        with _ABANDONED_LOADERS_LOCK:
+            _RESERVED_LOADERS.discard(worker)
 
 
 def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[], Any]) -> Any:
@@ -239,13 +249,15 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
     timeout = _resolve_plugin_load_timeout()
     if timeout <= 0:
         return fn()
-    _reserve_abandoned_loader_slot()
     outcome: list[Any] = []
     failure: list[BaseException] = []
 
     scope = _PluginLoadScope([ctx], parent=_active_load())
 
     def _worker() -> None:
+        with scope.lock:
+            if scope.state != "active":
+                return
         _discovery.load = scope
         token = _IN_PLUGIN_LOAD.set(scope)
         try:
@@ -263,17 +275,22 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
         target=contextvars.copy_context().run, args=(_worker,), name=f"{_LOADER_THREAD_PREFIX}{plugin_key}", daemon=True,
     )
     scope.worker = worker
-    worker.start()
-    try:
-        worker.join(timeout)
-    except BaseException:
-        # A failed or interrupted wait can leave register() running after the
-        # caller starts failure cleanup. Close registration before propagating.
-        scope.abandon(worker)
-        raise
-    if worker.is_alive():
-        scope.abandon(worker)
-        raise PluginLoadTimeout(f"load timed out after {timeout:g}s (import + register() never returned)")
+    with _reserve_loader_slot(worker):
+        try:
+            worker.start()
+            worker.join(timeout)
+        except BaseException:
+            # start() can be interrupted after native launch but before ident is set.
+            # Cancel a late entry under the same lock the worker checks before calling fn.
+            with scope.lock:
+                if worker.ident is None:
+                    scope.state = "finished"
+                    raise
+            scope.abandon(worker)
+            raise
+        if worker.is_alive():
+            scope.abandon(worker)
+            raise PluginLoadTimeout(f"load timed out after {timeout:g}s (import + register() never returned)")
     if failure:
         raise failure[0]
     return outcome[0]
