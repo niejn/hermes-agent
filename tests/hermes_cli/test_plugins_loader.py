@@ -92,3 +92,44 @@ def test_completed_load_context_can_start_an_independent_load(monkeypatch):
     copied = run("done", object(), contextvars.copy_context)
     assert not copied.run(plugins_loader.in_plugin_load_worker)
     assert copied.run(run, "next", object(), threading.current_thread) is not threading.current_thread()
+
+
+@pytest.mark.parametrize("failures", [{"outer"}, {"inner"}, {"outer", "inner"}])
+def test_host_notification_failure_preserves_timeout_cleanup(tmp_path, monkeypatch, failures):
+    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(plugins_loader, "_resolve_plugin_load_timeout", lambda: 2)
+    manager = PluginManager()
+    release = threading.Event()
+    workers, reports = [], []
+
+    def context(name):
+        ctx = PluginContext(PluginManifest(name=name, key=name, source="user"), manager)
+        ctx._on_abandon = lambda: notify(name)
+        return ctx
+
+    def notify(name):
+        # The first host notification can block or fail. All registrars must already be closed.
+        reports.append((name, outer._load_abandoned, inner._load_abandoned,
+                        workers[0] in plugins_loader._ABANDONED_LOADERS))
+        if name in failures:
+            raise RuntimeError("host notification unavailable")
+
+    outer, inner = context("outer"), context("inner")
+
+    def nested():
+        workers.append(threading.current_thread())
+        release.wait(15)
+
+    def load():
+        plugins_loader.run_with_load_deadline("inner", inner, nested)
+
+    try:
+        with pytest.raises(plugins_loader.PluginLoadTimeout, match="load timed out"):
+            plugins_loader.run_with_load_deadline("outer", outer, load)
+        assert reports == [("outer", True, True, True), ("inner", True, True, True)]
+    finally:
+        release.set()
+        if workers:
+            workers[0].join(5)

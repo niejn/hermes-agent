@@ -106,11 +106,22 @@ class _PluginLoadScope:
             self.contexts.append(ctx)
             return True
 
-    def abandon(self) -> tuple[PluginContext, ...]:
-        # Freeze membership before notifying hosts. Callbacks may re-enter the loader.
+    def abandon(self, worker: threading.Thread) -> None:
+        # Close every registrar before the first host notification can block or re-enter.
         with self.lock:
             self.state = "abandoned"
-            return tuple(self.contexts)
+            contexts = tuple(self.contexts)
+            for ctx in contexts:
+                ctx._load_abandoned = True
+        with _ABANDONED_LOADERS_LOCK:
+            _ABANDONED_LOADERS.append(worker)
+
+        # A failed notification must neither skip another host nor mask PluginLoadTimeout.
+        for ctx in contexts:
+            try:
+                ctx._abandon_load()
+            except Exception:  # health: allow BLE001 -- host errors may contain private configuration
+                logger.warning("Failed to notify plugin host after load timeout")
 
 
 _IN_PLUGIN_LOAD: contextvars.ContextVar[Optional[_PluginLoadScope]] = contextvars.ContextVar(
@@ -235,10 +246,7 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
-        for loaded_ctx in scope.abandon():
-            loaded_ctx._abandon_load()
-        with _ABANDONED_LOADERS_LOCK:
-            _ABANDONED_LOADERS.append(worker)
+        scope.abandon(worker)
         raise PluginLoadTimeout(f"load timed out after {timeout:g}s (import + register() never returned)")
     if failure:
         raise failure[0]
