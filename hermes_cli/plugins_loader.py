@@ -35,6 +35,7 @@ from hermes_cli.plugins_state import _plugin_settings_entry
 
 if TYPE_CHECKING:  # pragma: no cover
     from hermes_cli.plugins import LoadedPlugin, PluginContext
+    from hermes_cli.plugins_ledger import PluginRegistration
 
 logger = logging.getLogger("hermes_cli.plugins")
 
@@ -152,6 +153,10 @@ class PluginLoadTimeout(Exception):
     """The deadline expired or no deadline worker was available."""
 
 
+class PluginLoadCapacityExceeded(PluginLoadTimeout):
+    """No worker was admitted. The plugin can be tried on a later discovery."""
+
+
 def _active_load() -> Optional[_PluginLoadScope]:
     scope = _IN_PLUGIN_LOAD.get()
     return scope if scope is not None and scope.state == "active" else None
@@ -213,7 +218,7 @@ def _reserve_loader_slot(worker: threading.Thread) -> Iterator[None]:
         _ABANDONED_LOADERS[:] = [t for t in _ABANDONED_LOADERS if t.is_alive()]
         loading, timed_out = len(_RESERVED_LOADERS), len(_ABANDONED_LOADERS)
         if loading + timed_out >= _MAX_ABANDONED_LOADERS:
-            raise PluginLoadTimeout(
+            raise PluginLoadCapacityExceeded(
                 f"not loaded: {_MAX_ABANDONED_LOADERS} plugin loader slots occupied "
                 f"({loading} loading, {timed_out} timed out); retry after a worker exits"
             )
@@ -638,6 +643,8 @@ def adopt_published_for(plugin_dir: Path) -> None:
 
 
 class PluginLoaderMixin:
+    _plugins: dict[str, LoadedPlugin]
+    _registration_order: list[PluginRegistration]
     legacy_notices: LegacyNotices
     _plugins_reloaded_listeners: list[Callable]
 
@@ -647,8 +654,8 @@ class PluginLoaderMixin:
         ``{name, key, activated_now, deferred}`` summary per NEWLY loaded plugin — every plugin at boot,
         just the newcomer after a mid-run ``hermes plugins install/enable``, Desktop / dashboard /
         ``plugins.manage`` install-enable-update, a tool-triggered force re-discovery or the gateway's
-        ``reload-plugins`` verb (all of which run ``discover_plugins(force=True)``; a non-forced call
-        short-circuits on ``_discovered`` and never fires). See
+        ``reload-plugins`` verb (all of which run ``discover_plugins(force=True)``; an ordinary discovery can also
+        activate a plugin previously waiting for worker capacity). See
         :func:`hermes_cli.plugins_activation.plugin_activation_summary` for the payload: ``activated_now``
         (gateway commands/transforms/hooks/callbacks, live at once) vs ``deferred`` (``tools``/``prompt``
         until the next session, ``mcp_servers`` — the plugin's mcp.json server names — until ``mcp.reload``).
@@ -667,13 +674,12 @@ class PluginLoaderMixin:
                 pass
         return _unsubscribe
 
-    def _notify_plugin_loaded(self, loaded_before: frozenset) -> None:
-        """Fire every :meth:`on_plugin_loaded` listener for the plugins this sweep added over
-        ``loaded_before``; nothing new = no event. One raising listener never starves the rest."""
-        if not self._plugin_loaded_listeners:
+    def _notify_plugin_loaded(self, new_keys: frozenset[str]) -> None:
+        """Notify listeners outside the lock, only for additions captured by this sweep."""
+        if not new_keys or not self._plugin_loaded_listeners:
             return
         from hermes_cli.plugins_activation import activation_summaries
-        summaries = [s for s in activation_summaries(self) if s["key"] not in loaded_before]
+        summaries = [s for s in activation_summaries(self) if s["key"] in new_keys]
         if not summaries:
             return
         for callback in list(self._plugin_loaded_listeners):
@@ -744,13 +750,13 @@ class PluginLoaderMixin:
         from hermes_cli.plugins_discovery import _get_disabled_plugins, _get_enabled_plugins, gate_manifest
         with self._discovery_lock, _plugin_home_scope(self.owner_home):
             failed = next((p.manifest for p in self._plugins.values()
-                           if p.error and not p.enabled and p.manifest.kind == "platform"
+                           if p.error and not p.capacity_deferred and not p.enabled and p.manifest.kind == "platform"
                            and self._platform_name_from_manifest(p.manifest) == platform_name), None)
             # Re-gate: a placeholder (disabled, not enabled, catalog-removed) or a requires_hermes mismatch
             # carries the same error-set shape as a failed load but must never be imported.
             if failed is None or hermes_fit_error(failed) or gate_manifest(
                     failed, _get_disabled_plugins(), _get_enabled_plugins(),
-                    frozenset(self._plugins)).action not in ("defer", "load"):  # ty: ignore[missing-attribute] -- the PluginManager host owns _plugins
+                    frozenset(self._plugins)).action not in ("defer", "load"):
                 return False
             with _ABANDONED_LOADERS_LOCK:  # its hung import is still running: another retry only leaks a thread
                 if any(t.is_alive() and t.name == f"{_LOADER_THREAD_PREFIX}{manifest_key(failed)}" for t in _ABANDONED_LOADERS):
@@ -782,6 +788,9 @@ class PluginLoaderMixin:
                     if platform_registry.is_deferred_load_cancelled(platform_name, scope=scope):
                         return
                     self._load_plugin_scoped(_manifest)
+                    result = self._plugins[lookup_key]
+                    if result.capacity_deferred:
+                        raise PluginLoadCapacityExceeded(result.error)
 
             _loader.runs_under = self._discovery_lock  # ty: ignore[missing-attribute] -- the PluginManager host owns it
             previous = platform_registry.snapshot_registration(platform_name, scope=scope)
@@ -978,9 +987,12 @@ class PluginLoaderMixin:
         self._track_tool_override_policy(manifest, module_name)
         ctx = PluginContext(manifest, self)
         in_host = self._runs_in_plugin_host(manifest)
+        started = False
 
         def _import_and_register() -> bool:
             """Import + register() — the part a plugin controls, so the part the deadline covers."""
+            nonlocal started
+            started = True
             # Declared language packs register before any plugin code runs, inside the same ledger slice
             # so a failing register() unwinds them too.
             self._register_declared_locales(manifest, ctx)
@@ -1031,9 +1043,22 @@ class PluginLoaderMixin:
             # whole process (and every other plugin's registry) down with it; KeyboardInterrupt still propagates.
             # PluginLoadTimeout lands here as well: the abandoned worker's later registrations are refused
             # by ``ctx``, and whatever it registered before hanging is disposed below.
-            owned = [r for r in self._registration_order if r.plugin_key == plugin_key]
+            # Before admission only the new override policy needs undoing. Preserve a lazy
+            # platform's existing lease and client tools until the adapter actually runs.
+            waiting = not started and isinstance(exc, PluginLoadCapacityExceeded)
+            start = registration_start if waiting else 0
+            owned = [r for r in self._registration_order[start:] if r.plugin_key == plugin_key]
             self._dispose_registrations(owned)
             self._forget_registrations(owned)
+            if waiting:
+                previous = self._plugins.get(plugin_key)
+                if previous is not None and previous.deferred:
+                    loaded = previous
+                loaded.capacity_deferred = True
+                loaded.error = str(exc)
+                self._plugins[plugin_key] = loaded
+                logger.info("Plugin '%s' deferred: %s", manifest.name, exc)
+                return
             loaded.error = _load_error_text(exc)
             loaded.load_failed = True
             # register() may have subscribed before raising; a failed plugin must leave no callable reachable
