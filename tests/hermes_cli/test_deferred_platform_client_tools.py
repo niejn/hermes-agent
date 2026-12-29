@@ -432,6 +432,26 @@ class TestDeferredPlatformToolPreregistration:
         # The bookkeeping entry must not outlive the failed load attempt.
         assert "probeplat-platform" not in mgr._predeclared_tools
 
+    def test_capacity_deferral_preserves_tools_and_retries_on_lookup(self, tmp_path, probe, clean_registry, monkeypatch):
+        from gateway.platform_registry import platform_registry
+        from hermes_cli import plugins_loader
+        from hermes_cli.plugins import PluginManager
+        from tools.toolsets import resolve_toolset
+
+        manifest = _write_platform_plugin(tmp_path, "probeplat", with_tools_module=True)
+        mgr = PluginManager()
+        mgr._register_deferred_platform(manifest)
+        with monkeypatch.context() as patch:
+            patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+            assert platform_registry.get("probeplat") is None
+            assert resolve_toolset("probeplat") == ["probeplat_call"]
+            assert not mgr.failed_loads() and not mgr.ran()
+            assert not mgr.rearm_failed_platform("probeplat")
+            assert probe.adapter_imports == 0
+        platform_registry.get("probeplat")
+        assert probe.adapter_imports == probe.package_execs == probe.tools_execs == 1
+        assert mgr._plugins["probeplat-platform"].enabled
+
     def test_failed_load_is_rearmed_and_heals_on_next_lookup(self, tmp_path, probe, clean_registry, monkeypatch):
         """A platform whose first deferred load raises (e.g. a load-deadline overrun under startup I/O) is
         re-armed by the reconnect watcher's hook, so the next lookup imports it again and the platform

@@ -141,6 +141,59 @@ class TestPlatformRegistry:
         assert reg.configured_load(lambda name: name == entry.name) == ([entry], False)
         assert loads == [entry.name]
 
+    @pytest.mark.parametrize("inflight", [False, True])
+    def test_nested_worker_leaves_an_independent_busy_platform_pending(self, monkeypatch, inflight):
+        """Both an independent discovery lock and its in-flight publication can wait on our worker."""
+        from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+        monkeypatch.setattr(plugins_loader, "_resolve_plugin_load_timeout", lambda: 3)
+        reg = PlatformRegistry()
+        outer, inner, other = PluginManager(), PluginManager(), PluginManager()
+        ctx = PluginContext(PluginManifest(name="outer"), outer)
+        nested = PluginContext(PluginManifest(name="inner"), inner)
+        entry, _ = self._make_entry("busy")
+        ready, release = threading.Event(), threading.Event()
+        loads = []
+
+        def hold():
+            ready.set()
+            assert release.wait(10)
+
+        def load():
+            loads.append(entry.name)
+            if inflight:
+                hold()
+            reg.register(entry)
+
+        def compete():
+            with other._discovery_lock:
+                if inflight:
+                    reg.get(entry.name)
+                else:
+                    hold()
+
+        def register():
+            with inner._discovery_lock:
+                return plugins_loader.run_with_load_deadline(
+                    "inner", nested, lambda: reg.configured_load(lambda name: name == entry.name),
+                )
+
+        load.runs_under = other._discovery_lock
+        reg.register_deferred(entry.name, load)
+        competitor = threading.Thread(target=compete, daemon=True)
+        competitor.start()
+        try:
+            assert ready.wait(5)
+            with outer._discovery_lock:
+                assert plugins_loader.run_with_load_deadline("outer", ctx, register) == ([], True)
+            assert reg.pending_names() == [entry.name]
+        finally:
+            release.set()
+            competitor.join(5)
+        assert not competitor.is_alive()
+        assert reg.get(entry.name) is entry
+        assert loads == [entry.name]
+
     def test_replaced_loader_releases_previous_manager_before_acquiring_next(self):
         reg = PlatformRegistry()
         entry, _ = self._make_entry("switch")

@@ -638,3 +638,68 @@ class TestDirectoryPluginKeepsIdentityOverEntryPoint:
         rows = [r for r in _discover_all_plugins() if r[0] == "twin"]
         assert [r[3] for r in rows] == ["user"]
         assert rows[0][4] == installed
+
+
+def test_capacity_deferral_retries_only_unstarted_plugins(hermes_home, monkeypatch):
+    from hermes_cli import plugins, plugins_loader
+    from hermes_cli.plugins_activation import dependency_blocked_summaries
+
+    _enable(hermes_home, ["waiting", "disabledlater"])
+    _write_plugin(hermes_home / "plugins", "waiting",
+                  {"python_dependencies": ["missing_capacity_probe_pkg"]},
+                  "ctx.register_hook('post_tool_call', lambda **kw: None)")
+    _write_plugin(hermes_home / "plugins", "disabledlater")
+    mgr = PluginManager()
+    monkeypatch.setattr(plugins, "get_plugin_manager", lambda: mgr)
+    activated = []
+    mgr.on_plugin_loaded(activated.extend)
+    # Pause out-of-lock delivery until another discovery has activated the plugin.
+    delayed = []
+    with monkeypatch.context() as patch:
+        patch.setattr(mgr, "_notify_plugin_loaded", delayed.append)
+        patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+        mgr.discover_and_load()
+        mgr.discover_and_load()
+        assert not mgr.ran() and not mgr.failed_loads()
+        assert not dependency_blocked_summaries(mgr)
+        assert plugins.failed_plugin_loads_nowait() is None
+        assert not plugins.plugin_command_absent_nowait("waiting")
+        assert not plugins.hook_unused_nowait("post_tool_call")
+        assert not activated
+    _enable(hermes_home, ["waiting"])
+    mgr.discover_and_load()
+    mgr.discover_and_load()
+    for batch in delayed:
+        mgr._notify_plugin_loaded(batch)
+    assert [row["key"] for row in activated] == ["waiting"]
+    assert len(mgr._hooks["post_tool_call"]) == 1
+    assert [p.manifest.name for p in mgr.ran()] == ["waiting"]
+    assert plugins.failed_plugin_loads_nowait() == []
+
+
+def test_capacity_retry_preserves_success_and_real_failure(hermes_home, monkeypatch):
+    from hermes_cli import plugins_loader
+
+    _enable(hermes_home, ["healthy", "broken", "pending"])
+    _write_plugin(hermes_home / "plugins", "healthy")
+    _write_plugin(hermes_home / "plugins", "broken", register_body="raise ValueError('broken')")
+    _write_plugin(hermes_home / "plugins", "pending", {"requires_plugins": ["healthy", "broken"]})
+    mgr = PluginManager()
+    load = mgr._load_plugin
+
+    def load_with_pressure(manifest):
+        if manifest.name == "pending":
+            with monkeypatch.context() as patch:
+                patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+                return load(manifest)
+        return load(manifest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mgr, "_load_plugin", load_with_pressure)
+        mgr.discover_and_load()
+    healthy, broken = mgr._plugins["healthy"], mgr._plugins["broken"]
+    assert healthy.enabled and broken.load_failed and not mgr._plugins["pending"].enabled
+    mgr.discover_and_load()
+    assert mgr._plugins["pending"].enabled
+    assert mgr._plugins["healthy"] is healthy and mgr._plugins["broken"] is broken
+    assert mgr.failed_loads() == [broken]
