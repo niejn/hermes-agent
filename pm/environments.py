@@ -42,6 +42,11 @@ def published_plugin_records(home: Path) -> dict:
     publication or a concurrent replacement, including rollback between the read and the
     journal check. The reader must recheck after staging its candidate.
     """
+    # A launcher-provided interpreter neither publishes nor recovers this install.
+    # Its sandbox may not inspect the journal, so keep ordinary plugin discovery.
+    if named_install_state_dir() is not None:
+        return {}
+
     from pm import paths
     from pm.filesystem import read_bytes_or_none
 
