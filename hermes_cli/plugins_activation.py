@@ -255,8 +255,13 @@ def _go_live(name: str) -> tuple[Optional[dict[str, Any]], bool]:
         manager = get_plugin_manager()
         # Other forced passes (a reload-plugins verb, the dashboard) do not take the go-live lock, so the
         # reads share the discovery lock with the pass that produced them.
+        from hermes_cli.plugins_revision import activate_published
+        applied = activate_published(manager, name)
+        if applied is False:
+            return None, True
         with manager._discovery_lock:
-            manager.discover_and_load(force=True)
+            if applied is None:
+                manager.discover_and_load(force=True)
             activation = find_activation(activation_summaries(manager), name)
             blocked = None if activation else find_activation(dependency_blocked_summaries(manager), name)
             failed = activation is None and _plugin_load_failed(manager, name)
