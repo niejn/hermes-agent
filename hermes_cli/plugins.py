@@ -50,7 +50,7 @@ from hermes_cli.plugins_discovery import (
     resolve_manifest_winners, scan_directory,
 )
 from hermes_cli.plugins_loader import (
-    PluginHomeMoved, PluginLoaderMixin, _BARE_MODULE_SCOPE, _MODULE_NAMESPACE_LOCK, _NS_PARENT, _evict_modules,
+    DiscoveryLock, PluginHomeMoved, PluginLoaderMixin, _BARE_MODULE_SCOPE, _MODULE_NAMESPACE_LOCK, _NS_PARENT, _evict_modules,
     _plugin_home_scope, _serialized_replacement, evict_home_modules, in_plugin_load_worker,
 )
 from hermes_cli.plugins_dispatch import (
@@ -256,6 +256,7 @@ class LoadedPlugin:
     missing_dependencies: Optional[tuple[str, ...]] = None
     dependencies_read_on: Optional[tuple[str, ...]] = None  # the sys.path that verdict was read under
     revision: Optional[str] = None  # plugins_revision.plugin_revision: its code as this load read it
+    capacity_deferred: bool = False  # never admitted to import/register; safe to retry
 
 
 def _resolve_hook_callback_timeout() -> float:
@@ -303,7 +304,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # first lookup (background discovery) is removed, not never created.
         self._saw_home = os.path.isdir(self.home_path)
         self.legacy_notices = _plugin_process.legacy_notices
-        self._discovery_lock = threading.RLock()
+        self._discovery_lock = DiscoveryLock()
         self._discovered: bool = False
         # Set once a sweep has finished: ``_discovered`` flips when one starts (re-entrancy guard).
         self._sweep_finished: bool = False
@@ -510,59 +511,109 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             return
         with self._discovery_lock, _plugin_home_scope(self.owner_home), self._callbacks_kept_during_sweep(force):
             if self._discovered and not force:
-                return
-            # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
-            # (boot: everything; a mid-run install/enable: just the newcomer), keyed on the pre-sweep set.
-            # ``on_plugins_reloaded`` reports previously-loaded plugins that were activated again or unloaded
-            # so live adapters re-wire even when no newcomer appeared (#166360). Each activation has its own
-            # record; the module may be reused (unchanged SDK package) or absent (plugin host).
-            loaded_before = {k: p for k, p in self._plugins.items() if not p.error and not p.deferred}
-            # Read before the scan: a tree that moves while the sweep runs differs at the next compare.
-            self.tree_signature = plugin_tree_signature()
-            if force:
-                self.unload()  # the ledger owns teardown of process-global registries
-            if env_var_enabled("HERMES_SAFE_MODE"):
-                logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
-                self._discovered = self._sweep_finished = True
-                return
-            # Flag set up front as a re-entrancy guard (register() can trigger discovery again) but
-            # reset on failure so a failed scan is NOT cached as "discovered with an empty registry"
-            # — callers swallow the exception and would be stranded on the early return above.
-            self._discovered = True
-            try:
-                self._discover_and_load_inner()
-                # Now that plugins have had their chance to re-register, dispose the ones whose plugin did
-                # not come back (disabled, removed, or omitted from this discovery pass) so e.g. a disabled
-                # auth plugin's provider does not stay live process-wide until restart. See #91701.
-                self._evict_stale_persistent_registrations()
-                self._drop_stopped_hosted_objects()
-                # load_hermes_dotenv() ran at import, before plugin secret sources existed: re-pull.
-                # Plugin secret sources register during discover; the initial load_hermes_dotenv() already
-                # ran at import time. Re-pull so the first process sees plugin backends (tracking #64177).
-                self._refresh_secret_sources_after_discovery()
-                if force:
-                    # config.yaml shell hooks / outbound webhooks live in ``_hooks`` but are
-                    # config-owned; unload() wiped them and cannot restore them.
-                    # Re-register so force-reload is symmetric (#60036; tracking #64178 — salvaged from PR
-                    # #64188; outbound webhooks added per #92682 review).
-                    self._re_register_config_hooks_after_force()
-                    # Model providers load through providers/ discovery, which this sweep skips: re-scan
-                    # this home's provider plugins too, so an updated one reloads now (#153300). A
-                    # process that never imported providers has nothing stale to reload.
-                    if (providers := sys.modules.get("providers")) is not None:
-                        providers.refresh_bound_home()
-            except BaseException:
-                self._discovered = False
-                raise
-            self._sweep_finished = True
-            loaded_after = {k: p for k, p in self._plugins.items() if not p.error and not p.deferred}
-            reloaded_keys = [k for k, old in loaded_before.items() if loaded_after.get(k) is not old]
-            loaded_before_keys = frozenset(loaded_before)
-            del loaded_before, loaded_after
+                if not self._sweep_finished or env_var_enabled("HERMES_SAFE_MODE"):
+                    return
+                pending_keys = [k for k, p in self._plugins.items() if p.capacity_deferred and not p.deferred]
+                if not pending_keys:
+                    return
+                new_keys = self._retry_capacity_deferred(pending_keys)
+                reloaded_keys = []
+            else:
+                new_keys, reloaded_keys = self._discovery_sweep(force)
         # Outside the lock: a listener (the gateway's re-wire) may read the registry from another thread.
-        self._notify_plugin_loaded(loaded_before_keys)
+        self._notify_plugin_loaded(new_keys)
         if reloaded_keys:
             self._notify_plugins_reloaded(reloaded_keys)
+
+    def _retry_capacity_deferred(self, pending_keys: list[str]) -> frozenset[str]:
+        """Re-resolve fresh manifests for capacity-deferred keys and retry under the discovery lock.
+        Already-loaded plugins stay untouched; lazy adapters retry on lookup."""
+        activated: set[str] = set()
+        self._sweep_finished = False  # guard inline re-entry, including deadline-disabled imports
+        try:
+            winners = self._installed_manifests = self._winning_manifests()
+            disabled, enabled = _get_disabled_plugins(), _get_enabled_plugins()
+            keys = frozenset(winners)
+            to_load: dict[str, PluginManifest] = {}
+            for key in pending_keys:
+                manifest = winners.get(key)
+                if manifest is None:
+                    self._plugins.pop(key, None)
+                    continue
+                if self._gate_manifest(manifest, disabled, enabled, keys):
+                    to_load[key] = manifest
+                elif (
+                    manifest.kind != "model-provider"
+                    and (loaded := self._plugins.get(key)) is not None
+                    and loaded.enabled
+                    and not loaded.deferred
+                ):
+                    activated.add(key)
+            if to_load:
+                satisfied = {k: p.manifest for k, p in self._plugins.items() if p.enabled}
+                for key in resolve_plugin_load_order(to_load, satisfied=satisfied):
+                    manifest = to_load[key]
+                    self._warn_python_dependencies(manifest)
+                    self._validate_plugin_config_schema(manifest)
+                    self._load_plugin(manifest)
+                    if (loaded := self._plugins.get(key)) is not None and loaded.enabled and not loaded.deferred:
+                        activated.add(key)
+            if activated:
+                self._refresh_secret_sources_after_discovery()
+        finally:
+            self._sweep_finished = True
+        return frozenset(activated)
+
+    def _discovery_sweep(self, force: bool) -> tuple[frozenset[str], list[str]]:
+        # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
+        # (boot: everything; a mid-run install/enable: just the newcomer), keyed on the pre-sweep set.
+        # ``on_plugins_reloaded`` reports previously-loaded plugins that were activated again or unloaded
+        # so live adapters re-wire even when no newcomer appeared (#166360). Each activation has its own
+        # record; the module may be reused (unchanged SDK package) or absent (plugin host).
+        loaded_before = {k: p for k, p in self._plugins.items() if not p.error and not p.deferred}
+        # Read before the scan: a tree that moves while the sweep runs differs at the next compare.
+        self.tree_signature = plugin_tree_signature()
+        if force:
+            self.unload()  # the ledger owns teardown of process-global registries
+        if env_var_enabled("HERMES_SAFE_MODE"):
+            logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
+            self._discovered = self._sweep_finished = True
+            return frozenset(), []
+        # Flag set up front as a re-entrancy guard (register() can trigger discovery again) but
+        # reset on failure so a failed scan is NOT cached as "discovered with an empty registry"
+        # — callers swallow the exception and would be stranded on the early return above.
+        self._discovered = True
+        self._sweep_finished = False
+        try:
+            self._discover_and_load_inner()
+            # Now that plugins have had their chance to re-register, dispose the ones whose plugin did
+            # not come back (disabled, removed, or omitted from this discovery pass) so e.g. a disabled
+            # auth plugin's provider does not stay live process-wide until restart. See #91701.
+            self._evict_stale_persistent_registrations()
+            self._drop_stopped_hosted_objects()
+            # load_hermes_dotenv() ran at import, before plugin secret sources existed: re-pull.
+            # Plugin secret sources register during discover; the initial load_hermes_dotenv() already
+            # ran at import time. Re-pull so the first process sees plugin backends (tracking #64177).
+            self._refresh_secret_sources_after_discovery()
+            if force:
+                # config.yaml shell hooks / outbound webhooks live in ``_hooks`` but are
+                # config-owned; unload() wiped them and cannot restore them.
+                # Re-register so force-reload is symmetric (#60036; tracking #64178 — salvaged from PR
+                # #64188; outbound webhooks added per #92682 review).
+                self._re_register_config_hooks_after_force()
+                # Model providers load through providers/ discovery, which this sweep skips: re-scan
+                # this home's provider plugins too, so an updated one reloads now (#153300). A
+                # process that never imported providers has nothing stale to reload.
+                if (providers := sys.modules.get("providers")) is not None:
+                    providers.refresh_bound_home()
+        except BaseException:
+            self._discovered = False
+            raise
+        self._sweep_finished = True
+        loaded_after = {k: p for k, p in self._plugins.items() if not p.error and not p.deferred}
+        reloaded_keys = [k for k, old in loaded_before.items() if loaded_after.get(k) is not old]
+        # Snapshot only this sweep's additions. A concurrent retry can succeed before callbacks run.
+        return frozenset(loaded_after.keys() - loaded_before.keys()), reloaded_keys
 
     def _re_register_config_hooks_after_force(self) -> None:
         """Restore config-owned shell hooks/outbound webhooks after a force clear; each guarded
@@ -1336,7 +1387,10 @@ def _loaded_registry_nowait(check: Callable[[PluginManager], bool]) -> bool:
     if not manager._discovery_lock.acquire(blocking=False):
         return False
     try:
-        return manager._discovered and check(manager)
+        # A deferred first load can still supply this command, hook or sign-in provider.
+        if not manager._discovered or any(p.capacity_deferred and not p.deferred for p in manager._plugins.values()):
+            return False
+        return check(manager)
     finally:
         manager._discovery_lock.release()
 

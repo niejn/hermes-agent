@@ -111,6 +111,8 @@ def dependency_blocked_summaries(manager: Any) -> list[dict[str, Any]]:
     out = []
     for key, loaded in list(manager._plugins.items()):
         manifest = getattr(loaded, "manifest", None)
+        if getattr(loaded, "capacity_deferred", False):
+            continue
         if getattr(loaded, "error", None) and (missing := missing_python_dependencies(manifest)):
             out.append({"name": getattr(manifest, "name", None) or key, "key": key, "activated_now": {},
                         "deferred": {}, "missing_dependencies": missing})

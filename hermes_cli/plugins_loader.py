@@ -14,14 +14,16 @@ import importlib.machinery
 import importlib.metadata
 import importlib.util
 import logging
+import math
 import re
 import sys
 import threading
 import types
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Literal, Mapping, Optional, Union
 
 from home_retirement import per_home
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
@@ -33,6 +35,7 @@ from hermes_cli.plugins_state import _plugin_settings_entry
 
 if TYPE_CHECKING:  # pragma: no cover
     from hermes_cli.plugins import LoadedPlugin, PluginContext
+    from hermes_cli.plugins_ledger import PluginRegistration
 
 logger = logging.getLogger("hermes_cli.plugins")
 
@@ -43,28 +46,140 @@ _BARE_MODULE_SCOPE: dict[str, str] = {}  # bare module name -> owning scope_key
 # Per-plugin deadline on import + register(): ``plugins.load_timeout_seconds`` (default 10s, 0 disables,
 # clamped to the max). A plugin that never returns is skipped with a named reason and loading moves on
 # (#108139). Python cannot kill a thread, so the worker is abandoned as a daemon; the cap bounds how many
-# abandoned loaders one process may accumulate (#98382) — past it, further loads are refused, not run inline.
+# abandoned loaders one process may accumulate (#98382). Every deadline worker can time out, so
+# reserve its place before launch. Inline loads and synchronous nesting need no extra worker.
 _LOAD_TIMEOUT_SECS = 10.0
 _MAX_LOAD_TIMEOUT_SECS = 600.0
 _MAX_ABANDONED_LOADERS = 8
 _LOADER_THREAD_PREFIX = "plugin-load:"  # names each deadline-bounded load worker; the re-arm guard matches it
+_RESERVED_LOADERS: set[threading.Thread] = set()
 _ABANDONED_LOADERS: list[threading.Thread] = []
 _ABANDONED_LOADERS_LOCK = threading.Lock()
 # Guards creating a manager's plugin host, so concurrent first callers share one host process.
 _PLUGIN_HOST_CREATE_LOCK = threading.Lock()
-# PluginContexts of the outermost deadline-bounded load; set only inside its worker.
-_IN_PLUGIN_LOAD: contextvars.ContextVar[Optional[list[PluginContext]]] = contextvars.ContextVar(
+
+
+# Lock ownership follows the thread, even after retirement removes a manager
+# from the cache. A copied context must never inherit the parent's locks.
+_discovery = threading.local()
+
+
+class DiscoveryLock:
+    """Reentrant manager lock tracking discovery across nested managers on this thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if not self._lock.acquire(blocking, timeout):
+            return False
+        _discovery.depth = getattr(_discovery, "depth", 0) + 1
+        return True
+
+    def release(self) -> None:
+        self._lock.release()
+        _discovery.depth -= 1
+
+    def _is_owned(self) -> bool:
+        """Per-manager ownership differs from the thread's aggregate discovery depth."""
+        return self._lock._is_owned()  # ty: ignore[missing-attribute] -- RLock ownership probe
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+@dataclass
+class _PluginLoadScope:
+    """Only synchronous calls on the deadline worker share its timeout."""
+
+    contexts: list[PluginContext]
+    parent: _PluginLoadScope | None
+    worker: threading.Thread = field(init=False, repr=False)
+    state: Literal["active", "abandoned", "finished"] = "active"
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def enter_nested(self, ctx: PluginContext) -> bool:
+        # A copied context from a successful load may start a new deadline.
+        # A timed-out one must never grant itself a fresh deadline.
+        with self.lock:
+            if self.state == "abandoned":
+                raise PluginLoadTimeout("outer plugin load was abandoned")
+            # A copied context can outlive the worker. Its own caller must enforce
+            # the bound profile's timeout even if the outer load is still running.
+            if self.state == "finished" or threading.current_thread() is not self.worker:
+                return False
+            self.contexts.append(ctx)
+            return True
+
+    def blocks_discovery_lock(self, lock: object) -> bool:
+        """The joining caller holds the root lock. Only this worker can re-enter its inline loads."""
+        with self.lock:
+            if self.state != "active":
+                return False
+            # The registry may already be locked. Snapshot membership without taking
+            # a manager lock or calling back into the registry.
+            contexts = self.contexts[:1] if threading.current_thread() is self.worker else self.contexts.copy()
+        return any(ctx._manager._discovery_lock is lock for ctx in contexts)
+
+    def abandon(self, worker: threading.Thread) -> None:
+        # Close every registrar before the first host notification can block or re-enter.
+        with self.lock:
+            self.state = "abandoned"
+            contexts = tuple(self.contexts)
+            for ctx in contexts:
+                ctx._load_abandoned = True
+        with _ABANDONED_LOADERS_LOCK:
+            # Transfer the reservation before host callbacks can re-enter discovery.
+            _RESERVED_LOADERS.discard(worker)
+            _ABANDONED_LOADERS.append(worker)
+
+        # A failed notification must neither skip another host nor mask PluginLoadTimeout.
+        for ctx in contexts:
+            try:
+                ctx._abandon_load()
+            except Exception:  # health: allow BLE001 -- host errors may contain private configuration
+                logger.warning("Failed to notify plugin host after load timeout")
+
+
+_IN_PLUGIN_LOAD: contextvars.ContextVar[Optional[_PluginLoadScope]] = contextvars.ContextVar(
     "hermes_plugin_load_scope", default=None,
 )
 
 
 class PluginLoadTimeout(Exception):
-    """Raised on the loading thread when a plugin's import + ``register()`` overran its deadline."""
+    """The deadline expired or no deadline worker was available."""
+
+
+class PluginLoadCapacityExceeded(PluginLoadTimeout):
+    """No worker was admitted. The plugin can be tried on a later discovery."""
+
+
+def _active_load() -> Optional[_PluginLoadScope]:
+    scope = _IN_PLUGIN_LOAD.get()
+    return scope if scope is not None and scope.state == "active" else None
 
 
 def in_plugin_load_worker() -> bool:
     """True on a deadline worker thread; re-entrant discovery from there must not block on its own parent."""
-    return _IN_PLUGIN_LOAD.get() is not None
+    return _active_load() is not None
+
+
+def in_plugin_discovery() -> bool:
+    """Discovery owners and workers joined by those owners cannot wait for a YAML writer."""
+    return getattr(_discovery, "depth", 0) > 0 or in_plugin_load_worker()
+
+
+def plugin_load_parent_holds(lock: object) -> bool:
+    """A copied thread may start its own load while earlier discovery callers still wait."""
+    scope = _active_load()
+    while scope is not None:
+        if scope.blocks_discovery_lock(lock):
+            return True
+        scope = scope.parent
+    return False
 
 
 def _resolve_plugin_load_timeout() -> float:
@@ -82,8 +197,8 @@ def _resolve_plugin_load_timeout() -> float:
         return default
     except Exception:
         return default
-    if timeout < 0:
-        logger.warning("plugins.load_timeout_seconds=%g is negative; using default %gs", timeout, default)
+    if math.isnan(timeout) or timeout < 0:
+        logger.warning("plugins.load_timeout_seconds=%g is invalid; using default %gs", timeout, default)
         return default
     if timeout > _MAX_LOAD_TIMEOUT_SECS:
         logger.warning("plugins.load_timeout_seconds=%g exceeds max %gs; clamping", timeout,
@@ -92,18 +207,24 @@ def _resolve_plugin_load_timeout() -> float:
     return timeout
 
 
-def _reserve_abandoned_loader_slot() -> None:
-    """Drop finished abandoned loaders; refuse the load once the live cap is reached. Refusing beats
-    loading inline: at the cap the process already holds several hung loaders, so an inline load is the
-    exact startup hang this deadline exists to prevent."""
+@contextmanager
+def _reserve_loader_slot(worker: threading.Thread) -> Iterator[None]:
+    """Refuse immediately at capacity. A caller may hold a discovery lock needed by a worker."""
     with _ABANDONED_LOADERS_LOCK:
+        # Only abandoned workers can be pruned by liveness. A reservation may still be starting.
         _ABANDONED_LOADERS[:] = [t for t in _ABANDONED_LOADERS if t.is_alive()]
-        if len(_ABANDONED_LOADERS) < _MAX_ABANDONED_LOADERS:
-            return
-    raise PluginLoadTimeout(
-        f"not loaded: {_MAX_ABANDONED_LOADERS} abandoned plugin loader thread(s) are still running "
-        f"(plugins.load_timeout_seconds); restart Hermes to retry"
-    )
+        loading, timed_out = len(_RESERVED_LOADERS), len(_ABANDONED_LOADERS)
+        if loading + timed_out >= _MAX_ABANDONED_LOADERS:
+            raise PluginLoadCapacityExceeded(
+                f"not loaded: {_MAX_ABANDONED_LOADERS} plugin loader slots occupied "
+                f"({loading} loading, {timed_out} timed out); retry after a worker exits"
+            )
+        _RESERVED_LOADERS.add(worker)
+    try:
+        yield
+    finally:
+        with _ABANDONED_LOADERS_LOCK:
+            _RESERVED_LOADERS.discard(worker)
 
 
 def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[], Any]) -> Any:
@@ -116,41 +237,61 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
     """
     # Re-entrant load on our own deadline worker: run inline; the outer deadline covers it.
     outer_scope = _IN_PLUGIN_LOAD.get()
-    if outer_scope is not None:
-        outer_scope.append(ctx)
+    if outer_scope is not None and outer_scope.enter_nested(ctx):
         try:
-            return fn()
+            result = fn()
         finally:
-            outer_scope.remove(ctx)
+            with outer_scope.lock:
+                outer_scope.contexts.remove(ctx)
+                abandoned = outer_scope.state == "abandoned"
+        if abandoned:
+            # Returning success would publish staged registrations after the deadline.
+            raise PluginLoadTimeout("outer plugin load was abandoned")
+        return result
     timeout = _resolve_plugin_load_timeout()
     if timeout <= 0:
         return fn()
-    _reserve_abandoned_loader_slot()
     outcome: list[Any] = []
     failure: list[BaseException] = []
 
-    scope = [ctx]
+    scope = _PluginLoadScope([ctx], parent=_active_load())
 
     def _worker() -> None:
+        with scope.lock:
+            if scope.state != "active":
+                return
         token = _IN_PLUGIN_LOAD.set(scope)
         try:
             outcome.append(fn())
         except BaseException as exc:  # re-raised on the loading thread, KeyboardInterrupt included
             failure.append(exc)
         finally:
+            # reset() alone cannot invalidate a context copied by register() for later use.
+            with scope.lock:
+                if scope.state == "active":
+                    scope.state = "finished"
             _IN_PLUGIN_LOAD.reset(token)
 
     worker = threading.Thread(
         target=contextvars.copy_context().run, args=(_worker,), name=f"{_LOADER_THREAD_PREFIX}{plugin_key}", daemon=True,
     )
-    worker.start()
-    worker.join(timeout)
-    if worker.is_alive():
-        for loaded_ctx in scope:
-            loaded_ctx._abandon_load()
-        with _ABANDONED_LOADERS_LOCK:
-            _ABANDONED_LOADERS.append(worker)
-        raise PluginLoadTimeout(f"load timed out after {timeout:g}s (import + register() never returned)")
+    scope.worker = worker
+    with _reserve_loader_slot(worker):
+        try:
+            worker.start()
+            worker.join(timeout)
+        except BaseException:
+            # start() can be interrupted after native launch but before ident is set.
+            # Cancel a late entry under the same lock the worker checks before calling fn.
+            with scope.lock:
+                if worker.ident is None:
+                    scope.state = "finished"
+                    raise
+            scope.abandon(worker)
+            raise
+        if worker.is_alive():
+            scope.abandon(worker)
+            raise PluginLoadTimeout(f"load timed out after {timeout:g}s (import + register() never returned)")
     if failure:
         raise failure[0]
     return outcome[0]
@@ -498,6 +639,8 @@ def adopt_published_for(plugin_dir: Path) -> None:
 
 
 class PluginLoaderMixin:
+    _plugins: dict[str, LoadedPlugin]
+    _registration_order: list[PluginRegistration]
     legacy_notices: LegacyNotices
     _plugins_reloaded_listeners: list[Callable]
 
@@ -507,8 +650,8 @@ class PluginLoaderMixin:
         ``{name, key, activated_now, deferred}`` summary per NEWLY loaded plugin — every plugin at boot,
         just the newcomer after a mid-run ``hermes plugins install/enable``, Desktop / dashboard /
         ``plugins.manage`` install-enable-update, a tool-triggered force re-discovery or the gateway's
-        ``reload-plugins`` verb (all of which run ``discover_plugins(force=True)``; a non-forced call
-        short-circuits on ``_discovered`` and never fires). See
+        ``reload-plugins`` verb (all of which run ``discover_plugins(force=True)``; an ordinary discovery can also
+        activate a plugin previously waiting for worker capacity). See
         :func:`hermes_cli.plugins_activation.plugin_activation_summary` for the payload: ``activated_now``
         (gateway commands/transforms/hooks/callbacks, live at once) vs ``deferred`` (``tools``/``prompt``
         until the next session, ``mcp_servers`` — the plugin's mcp.json server names — until ``mcp.reload``).
@@ -527,13 +670,12 @@ class PluginLoaderMixin:
                 pass
         return _unsubscribe
 
-    def _notify_plugin_loaded(self, loaded_before: frozenset) -> None:
-        """Fire every :meth:`on_plugin_loaded` listener for the plugins this sweep added over
-        ``loaded_before``; nothing new = no event. One raising listener never starves the rest."""
-        if not self._plugin_loaded_listeners:
+    def _notify_plugin_loaded(self, new_keys: frozenset[str]) -> None:
+        """Notify listeners outside the lock, only for additions captured by this sweep."""
+        if not new_keys or not self._plugin_loaded_listeners:
             return
         from hermes_cli.plugins_activation import activation_summaries
-        summaries = [s for s in activation_summaries(self) if s["key"] not in loaded_before]
+        summaries = [s for s in activation_summaries(self) if s["key"] in new_keys]
         if not summaries:
             return
         for callback in list(self._plugin_loaded_listeners):
@@ -604,13 +746,13 @@ class PluginLoaderMixin:
         from hermes_cli.plugins_discovery import _get_disabled_plugins, _get_enabled_plugins, gate_manifest
         with self._discovery_lock, _plugin_home_scope(self.owner_home):
             failed = next((p.manifest for p in self._plugins.values()
-                           if p.error and not p.enabled and p.manifest.kind == "platform"
+                           if p.error and not p.capacity_deferred and not p.enabled and p.manifest.kind == "platform"
                            and self._platform_name_from_manifest(p.manifest) == platform_name), None)
             # Re-gate: a placeholder (disabled, not enabled, catalog-removed) or a requires_hermes mismatch
             # carries the same error-set shape as a failed load but must never be imported.
             if failed is None or hermes_fit_error(failed) or gate_manifest(
                     failed, _get_disabled_plugins(), _get_enabled_plugins(),
-                    frozenset(self._plugins)).action not in ("defer", "load"):  # ty: ignore[missing-attribute] -- the PluginManager host owns _plugins
+                    frozenset(self._plugins)).action not in ("defer", "load"):
                 return False
             with _ABANDONED_LOADERS_LOCK:  # its hung import is still running: another retry only leaks a thread
                 if any(t.is_alive() and t.name == f"{_LOADER_THREAD_PREFIX}{manifest_key(failed)}" for t in _ABANDONED_LOADERS):
@@ -642,7 +784,11 @@ class PluginLoaderMixin:
                     if platform_registry.is_deferred_load_cancelled(platform_name, scope=scope):
                         return
                     self._load_plugin_scoped(_manifest)
+                    result = self._plugins[lookup_key]
+                    if result.capacity_deferred:
+                        raise PluginLoadCapacityExceeded(result.error)
 
+            _loader.runs_under = self._discovery_lock  # ty: ignore[missing-attribute] -- the PluginManager host owns it
             previous = platform_registry.snapshot_registration(platform_name, scope=scope)
             platform_registry.register_deferred(platform_name, _loader, scope=scope)
             # Lets the gateway config pass recognise an env-only setup (sms: TWILIO_*) without
@@ -837,9 +983,12 @@ class PluginLoaderMixin:
         self._track_tool_override_policy(manifest, module_name)
         ctx = PluginContext(manifest, self)
         in_host = self._runs_in_plugin_host(manifest)
+        started = False
 
         def _import_and_register() -> bool:
             """Import + register() — the part a plugin controls, so the part the deadline covers."""
+            nonlocal started
+            started = True
             # Declared language packs register before any plugin code runs, inside the same ledger slice
             # so a failing register() unwinds them too.
             self._register_declared_locales(manifest, ctx)
@@ -890,9 +1039,22 @@ class PluginLoaderMixin:
             # whole process (and every other plugin's registry) down with it; KeyboardInterrupt still propagates.
             # PluginLoadTimeout lands here as well: the abandoned worker's later registrations are refused
             # by ``ctx``, and whatever it registered before hanging is disposed below.
-            owned = [r for r in self._registration_order if r.plugin_key == plugin_key]
+            # Before admission only the new override policy needs undoing. Preserve a lazy
+            # platform's existing lease and client tools until the adapter actually runs.
+            waiting = not started and isinstance(exc, PluginLoadCapacityExceeded)
+            start = registration_start if waiting else 0
+            owned = [r for r in self._registration_order[start:] if r.plugin_key == plugin_key]
             self._dispose_registrations(owned)
             self._forget_registrations(owned)
+            if waiting:
+                previous = self._plugins.get(plugin_key)
+                if previous is not None and previous.deferred:
+                    loaded = previous
+                loaded.capacity_deferred = True
+                loaded.error = str(exc)
+                self._plugins[plugin_key] = loaded
+                logger.info("Plugin '%s' deferred: %s", manifest.name, exc)
+                return
             loaded.error = _load_error_text(exc)
             loaded.load_failed = True
             # register() may have subscribed before raising; a failed plugin must leave no callable reachable
