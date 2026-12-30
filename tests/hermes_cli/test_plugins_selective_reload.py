@@ -17,7 +17,7 @@ from pm.store import tree_digest
 from tools.registry import registry
 
 
-def _publish(root: Path, name: str, version: int, extra: str = "", options: str = "") -> None:
+def _publish(root: Path, name: str, version: int, extra: str = "", options: str = "", *, before: str = "") -> None:
     directory = root / name
     directory.mkdir(exist_ok=True)
     (directory / "plugin.yaml").write_text(f"name: {name}\nversion: '1.{version}'\n", encoding="utf-8")
@@ -30,6 +30,7 @@ def _publish(root: Path, name: str, version: int, extra: str = "", options: str 
         "    return VALUE\n"
         f"handler.version = {version}\n"
         "def register(ctx):\n"
+        f"{before}"
         f"    for name in ('{name}_one', '{name}_two'):\n"
         f"        handles.append(ctx.register_tool(name, '{name}', {{'name': name}}, handler{options}))\n"
         + extra, encoding="utf-8",
@@ -303,9 +304,23 @@ def test_failed_publication_is_not_a_request_for_full_discovery(active):
     assert previous.handler({}) == 1
 
 
+def test_caught_invalid_platforms_cannot_be_retried_as_an_unrestricted_tool(active):
+    manager, root = active
+    old = registry.get_entry("reload_alpha_one")
+    _publish(root, "reload_alpha", 2, before=(
+        "    try:\n"
+        "        ctx.register_tool('reload_alpha_one', 'reload_alpha', {'name': 'reload_alpha_one'},\n"
+        "                          handler, default_platforms=None)\n"
+        "    except (TypeError, ValueError):\n"
+        "        pass\n"
+    ))
+    assert manager.reload_changed_plugins({"reload_alpha"}) == set()
+    assert registry.get_entry("reload_alpha_one") is old
+
+
 @pytest.mark.parametrize("options", [
     ", requires_env=['NEW_SECRET']", ", default_platforms=('telegram',)", ", is_async=True",
-    ", description='changed'", ", check_fn=lambda: True", ", default_platforms=None",
+    ", description='changed'", ", check_fn=lambda: True",
     ", strict_args=True", ", validate_args=lambda args: None",
 ])
 def test_new_calling_or_availability_contract_requires_fresh_activation(active, options):
