@@ -6,11 +6,13 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from hermes_cli import plugins
+from hermes_cli import plugins, plugins_loader, plugins_revision
 from hermes_cli.plugins_revision import activate_published, reconcile_publications
+from pm import store
 from pm.store import tree_digest
 from tools.registry import registry
 
@@ -153,6 +155,128 @@ def test_publication_during_forced_scan_keeps_live_plugins(active, monkeypatch):
     assert manager.tree_signature == signature
     manager.discover_and_load(force=True)
     assert _live_tool("reload_alpha_one").handler({}) == 3
+
+
+@pytest.mark.parametrize("failure", [
+    "    raise RuntimeError('startup failed')\n",
+    "    raise FileNotFoundError('missing resource after registration')\n",
+    "    ctx.register_hook('pre_tool_call', lambda **kw: None)\n",
+])
+def test_watcher_retries_failed_registration_only_on_request_or_update(active, tmp_path, monkeypatch, failure):
+    manager, root = active
+    previous = _live_tool("reload_alpha_one")
+    calls = tmp_path / "calls"
+    now = 0
+    monkeypatch.setattr(plugins_revision, "time", SimpleNamespace(monotonic=lambda: now), raising=False)
+    _publish(root, "reload_alpha", 2,
+             f"    with open({str(calls)!r}, 'a') as f:\n        f.write('attempt\\n')\n" + failure)
+    reconcile_publications(manager, audit=False)
+    now += 3600
+    reconcile_publications(manager, audit=True)
+    assert calls.read_text().splitlines() == ["attempt"]
+    assert _live_tool("reload_alpha_one") is previous
+    assert activate_published(manager, "reload_alpha") is False
+    now += 3600
+    reconcile_publications(manager, audit=False)
+    assert calls.read_text().splitlines() == ["attempt", "attempt"]
+    assert previous.handler({}) == 1
+    _publish(root, "reload_alpha", 3)
+    reconcile_publications(manager, audit=False)
+    assert _live_tool("reload_alpha_one").handler({}) == 3
+
+
+def test_failed_explicit_preflight_does_not_rearm_rejected_registration(active, tmp_path, monkeypatch):
+    manager, root = active
+    calls = tmp_path / "calls"
+    now = 0
+    monkeypatch.setattr(plugins_revision, "time", SimpleNamespace(monotonic=lambda: now), raising=False)
+    _publish(root, "reload_alpha", 2,
+             f"    with open({str(calls)!r}, 'a') as f:\n        f.write('attempt\\n')\n"
+             "    raise RuntimeError('rejected')\n")
+    reconcile_publications(manager, audit=False)
+    assert calls.read_text().splitlines() == ["attempt"]
+
+    reads = []
+
+    def busy(directory):
+        reads.append(directory)
+        raise BlockingIOError("publication still in progress")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "tree_digest", busy)
+        assert activate_published(manager, "reload_alpha") is False
+    assert reads == [root / "reload_alpha"]
+    now += 3600
+    reconcile_publications(manager, audit=False)
+    assert calls.read_text().splitlines() == ["attempt"]
+
+
+def test_reinstall_resets_generation_without_repeating_failed_registration(active, tmp_path):
+    manager, root = active
+    calls = tmp_path / "calls"
+    failure = (f"    with open({str(calls)!r}, 'a') as f: f.write('attempt\\n')\n"
+               "    raise RuntimeError('rejected')\n")
+    # Reinstalling the same name can restart generation numbering with a new digest.
+    for generation in (5, 1):
+        _publish(root, "reload_alpha", generation, failure)
+        reconcile_publications(manager, audit=False)
+        reconcile_publications(manager, audit=False)
+    assert calls.read_text().splitlines() == ["attempt", "attempt"]
+    assert _live_tool("reload_alpha_one").handler({}) == 1
+
+
+def test_late_failure_cannot_rearm_a_newer_rejected_publication(active, tmp_path, monkeypatch):
+    manager, root = active
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(plugins_loader, "_LOAD_TIMEOUT_SECS", 60)
+    monkeypatch.setitem(sys.modules, "reload_test_events", SimpleNamespace(entered=entered, release=release))
+    _publish(root, "reload_alpha", 2,
+             "    from reload_test_events import entered, release\n"
+             "    entered.set()\n"
+             "    assert release.wait(timeout=30)\n"
+             "    raise RuntimeError('older failure')\n")
+    calls = tmp_path / "calls"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        older = pool.submit(activate_published, manager, "reload_alpha")
+        try:
+            assert entered.wait(timeout=10)
+            _publish(root, "reload_alpha", 3,
+                     f"    with open({str(calls)!r}, 'a') as f:\n        f.write('newer\\n')\n"
+                     "    raise RuntimeError('newer failure')\n")
+            reconcile_publications(manager, audit=False)
+            assert calls.read_text().splitlines() == ["newer"]
+            assert not older.done()
+        finally:
+            release.set()
+        assert older.result(timeout=10) is False
+    reconcile_publications(manager, audit=False)
+    assert calls.read_text().splitlines() == ["newer"]
+    assert _live_tool("reload_alpha_one").handler({}) == 1
+
+
+def test_watcher_backs_off_transient_read_errors_then_activates_same_receipt(active, monkeypatch):
+    manager, root = active
+    previous = _live_tool("reload_alpha_one")
+    _publish(root, "reload_alpha", 2)
+    now = 0
+    errors = []
+
+    def unstable_digest(directory):
+        if directory == root / "reload_alpha" and len(errors) < 2:
+            errors.append(now)
+            raise BlockingIOError("publication still in progress")
+        return tree_digest(directory)
+
+    # Advance just the retry clock. Worker deadlines must keep their real monotonic clock.
+    monkeypatch.setattr(plugins_revision, "time", SimpleNamespace(monotonic=lambda: now), raising=False)
+    monkeypatch.setattr(store, "tree_digest", unstable_digest)
+    for now in (0, 30, 60, 120, 179):
+        reconcile_publications(manager, audit=False)
+        assert _live_tool("reload_alpha_one") is previous
+    assert errors == [0, 60]
+    now = 180
+    reconcile_publications(manager, audit=False)
+    assert _live_tool("reload_alpha_one").handler({}) == 2
 
 
 def test_failed_publication_is_not_a_request_for_full_discovery(active):

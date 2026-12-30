@@ -14,6 +14,9 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import time
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +58,37 @@ def source_digest(root: Any) -> str:
             digest.update(path.relative_to(base).as_posix().encode("utf-8", "surrogatepass"))
             digest.update(b"\0" + hashlib.sha256(body).digest())
     return digest.hexdigest()[:16]
+
+
+class ReloadResult(Enum):
+    ACTIVATED = "activated"
+    REJECTED = "rejected"
+    UNREADABLE = "unreadable"
+
+
+@dataclass(frozen=True)
+class ReloadFailure:
+    """Only the active plugin owns its last failed receipt. Replacement drops this state."""
+
+    version: tuple[int, str]
+    delay: float
+    retry_at: float
+
+    def blocks(self, version: tuple[int, str]) -> bool:
+        return self.version == version and time.monotonic() < self.retry_at
+
+    @classmethod
+    def record(cls, version: tuple[int, str], previous: ReloadFailure | None, *, transient: bool) -> ReloadFailure:
+        # An incompatible contract or failed register() can have side effects. Only
+        # an explicit request or a different publication may try that code again.
+        # A preflight error on a manual retry must not re-enable a rejected registration.
+        if previous is not None and previous.version == version and not previous.delay:
+            return previous
+        if not transient:
+            return cls(version, 0, float("inf"))
+        prior = previous.delay if previous is not None and previous.version == version else 0
+        delay = min(900, 2 * prior) if prior else 60
+        return cls(version, delay, time.monotonic() + delay)
 
 
 def publication_versions(home: Path) -> dict[str, tuple[int, str]]:
@@ -181,9 +215,11 @@ def reconcile_publications(manager: Any, *, audit: bool) -> None:
         return
     versions = publication_versions(manager.owner_home)
     # A legacy module has no attested generation. Never label it with a later receipt.
-    pending = {key for key, plugin in active.items() if key in versions and plugin.publication != versions[key]}
+    pending = {key for key, plugin in active.items()
+               if key in versions and plugin.publication != versions[key]
+               and (plugin.reload_failure is None or not plugin.reload_failure.blocks(versions[key]))}
     if pending:
-        manager.reload_changed_plugins(pending)
+        manager.reload_changed_plugins(pending, automatic=True)
     if audit:
         _audit_publications(manager.owner_home, active, versions)
 
