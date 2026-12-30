@@ -13,6 +13,7 @@ import logging
 import sys
 import threading
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Awaitable, Callable, Optional, Sequence
 
 from gateway.platform_adapter import (
@@ -27,7 +28,16 @@ _OFF_LOOP_DEPS_RESULT: contextvars.ContextVar[Optional[bool]] = contextvars.Cont
     "platform_off_loop_deps_result", default=None)
 
 _LoadKey = tuple[Optional[str], str]
-_Loader = Callable[[], None]
+
+
+class DeferredLoad(Enum):
+    """An unstarted loader may explicitly keep its lease or withdraw an obsolete registration."""
+
+    RETRY = "retry"
+    WITHDRAWN = "withdrawn"
+
+
+_Loader = Callable[[], Optional[DeferredLoad]]
 
 
 def _plugin_scope_from_callable(callback: Callable) -> Optional[str]:
@@ -425,27 +435,26 @@ class PlatformRegistry:
 
     def _run_deferred(self, load_key: _LoadKey, loader: _Loader, event: threading.Event) -> bool:
         scope, name = load_key
-        at_capacity = False
+        outcome = None
         token = self._loading.set(self._loading.get() | {load_key})
         try:
-            loader()
+            outcome = loader()
         except Exception as e:
-            from hermes_cli.plugins_loader import PluginLoadCapacityExceeded
-            at_capacity = isinstance(e, PluginLoadCapacityExceeded)
-            if not at_capacity:
-                logger.warning("Deferred load of platform '%s' failed: %s", name, e, exc_info=True)
+            logger.warning("Deferred load of platform '%s' failed: %s", name, e, exc_info=True)
         finally:
             self._loading.reset(token)
             with self._lock:
                 was_cancelled = load_key in self._cancelled_inflight
                 entries, deferred = self._scope_maps(scope)
-                if name not in entries and not at_capacity:
+                # Both a failed register() and an explicit withdrawal can dispose the lease.
+                # Only the latter lets YAML cleanup treat this absence as intentional.
+                if name not in entries and outcome is not DeferredLoad.RETRY and outcome is not DeferredLoad.WITHDRAWN:
                     self._failed_loads.add(load_key)
                 if not was_cancelled and name not in entries and name not in deferred:
-                    if at_capacity:
+                    if outcome is DeferredLoad.RETRY:
                         # No import ran. Restore the same lease for the next lookup, without spinning.
                         self.register_deferred(name, loader, scope=scope)
-                    else:
+                    elif outcome is not DeferredLoad.WITHDRAWN:
                         self._consumed_loaders[load_key] = loader
                 self._inflight.pop(load_key, None)
                 self._inflight_loaders.pop(load_key, None)

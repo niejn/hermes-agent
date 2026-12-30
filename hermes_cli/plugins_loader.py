@@ -31,6 +31,7 @@ from registration_lifecycle import replacement_coordinator
 from hermes_cli.plugin_sdk import LegacyNotices, legacy_entry, registration
 from hermes_cli.plugins_discovery import ENTRY_POINTS_GROUP, _select_entry_point_group
 from hermes_cli.plugins_manifest import PluginManifest, manifest_key, portable_mcp_server_name, validate_config_schema
+from hermes_cli.plugins_revision import plugin_revision
 from hermes_cli.plugins_state import _plugin_settings_entry
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -728,6 +729,11 @@ class PluginLoaderMixin:
         ``hermes plugins list`` until then."""
         from hermes_cli.plugins import LoadedPlugin
         lookup_key = manifest_key(manifest)
+        # Client tools execute the package before the lazy adapter's normal compatibility check.
+        if manifest.provides_tools and (reason := hermes_fit_error(manifest)):
+            self._plugins[lookup_key] = LoadedPlugin(manifest, error=reason)
+            logger.warning("Plugin '%s' skipped: %s", lookup_key, reason)
+            return
         loaded = LoadedPlugin(manifest=manifest, enabled=True, deferred=True)
         self._plugins[lookup_key] = loaded
         if not self._lease_deferred_platform(manifest, lookup_key):
@@ -736,29 +742,36 @@ class PluginLoaderMixin:
             # registrations need the coordinator lock this thread would otherwise still hold.
             self._load_plugin(manifest)
             return
-        self._register_deferred_platform_tools(manifest, loaded)
+        if manifest.source == "bundled":
+            self._register_deferred_platform_tools(manifest, loaded)
 
     def rearm_failed_platform(self, platform_name: str) -> bool:
         """Re-lease the deferred loader of a platform plugin whose load failed, so the next registry lookup
         retries the import. A failed load disposes its lease (the registry forgets the platform), so without
         this a load that raised or overran its deadline at startup stays down until a forced re-discovery
         (#126356). True when a loader was re-armed."""
-        from hermes_cli.plugins_discovery import _get_disabled_plugins, _get_enabled_plugins, gate_manifest
         with self._discovery_lock, _plugin_home_scope(self.owner_home):
-            failed = next((p.manifest for p in self._plugins.values()
-                           if p.error and not p.capacity_deferred and not p.enabled and p.manifest.kind == "platform"
-                           and self._platform_name_from_manifest(p.manifest) == platform_name), None)
-            # Re-gate: a placeholder (disabled, not enabled, catalog-removed) or a requires_hermes mismatch
-            # carries the same error-set shape as a failed load but must never be imported.
-            if failed is None or hermes_fit_error(failed) or gate_manifest(
-                    failed, _get_disabled_plugins(), _get_enabled_plugins(),
-                    frozenset(self._plugins)).action not in ("defer", "load"):
+            if self._platform_loading_paused():
+                return False
+            key = next((k for k, p in self._plugins.items()
+                        if p.error and not p.capacity_deferred and not p.enabled and p.manifest.kind == "platform"
+                        and self._platform_name_from_manifest(p.manifest) == platform_name), None)
+            if key is None:
                 return False
             with _ABANDONED_LOADERS_LOCK:  # its hung import is still running: another retry only leaks a thread
-                if any(t.is_alive() and t.name == f"{_LOADER_THREAD_PREFIX}{manifest_key(failed)}" for t in _ABANDONED_LOADERS):
+                if any(t.is_alive() and t.name == f"{_LOADER_THREAD_PREFIX}{key}" for t in _ABANDONED_LOADERS):
                     return False
+            # A disabled placeholder may have been re-enabled after an upgrade. Its old
+            # manifest identifies the key only, never the code to import on reconnect.
+            candidate = self._retry_candidates([key]).get(key)
+            if candidate is None:
+                return False
+            manifest, verdict = candidate
+            if (manifest.kind != "platform" or self._platform_name_from_manifest(manifest) != platform_name
+                    or verdict.action not in ("defer", "load") or hermes_fit_error(manifest)):
+                return False
             logger.info("Re-arming failed platform plugin load: %s", platform_name)
-            self._register_deferred_platform(failed)
+            self._register_deferred_platform(manifest)
             return True
 
     def failed_loads(self) -> list[LoadedPlugin]:
@@ -774,19 +787,27 @@ class PluginLoaderMixin:
         """Publish the deferred loader as a ledger-owned lease; False when the registry refused it."""
         platform_name = self._platform_name_from_manifest(manifest)
         try:
-            from gateway.platform_registry import platform_registry
+            from gateway.platform_registry import DeferredLoad, platform_registry
             scope = self.scope_key
+            discovered = self._installed_manifests is not None and lookup_key in self._installed_manifests
 
-            def _loader(_manifest: PluginManifest = manifest) -> None:
+            def _loader() -> Optional[DeferredLoad]:
                 # Lock before checking cancellation: if an unload won the race it restored the predecessor
                 # and this loader must publish nothing; if loading won, unload waits and disposes the set.
                 with self._discovery_lock, _plugin_home_scope(self.owner_home):
                     if platform_registry.is_deferred_load_cancelled(platform_name, scope=scope):
-                        return
-                    self._load_plugin_scoped(_manifest)
-                    result = self._plugins[lookup_key]
-                    if result.capacity_deferred:
-                        raise PluginLoadCapacityExceeded(result.error)
+                        return DeferredLoad.WITHDRAWN
+                    if self._platform_loading_paused():
+                        return DeferredLoad.RETRY
+                    previous = self._plugins.get(lookup_key)
+                    if previous is None or previous.manifest is not manifest:
+                        return DeferredLoad.WITHDRAWN
+                    if discovered or previous.capacity_deferred:
+                        decision = self._retry_deferred_platform(lookup_key, previous)
+                        if decision != "admit":
+                            return DeferredLoad.WITHDRAWN if decision == "withdraw" else None
+                    self._load_plugin_scoped(manifest)
+                    return DeferredLoad.RETRY if self._plugins[lookup_key].capacity_deferred else None
 
             _loader.runs_under = self._discovery_lock  # ty: ignore[missing-attribute] -- the PluginManager host owns it
             previous = platform_registry.snapshot_registration(platform_name, scope=scope)
@@ -860,6 +881,8 @@ class PluginLoaderMixin:
             return registered
 
         try:
+            # A later capacity retry may reuse this package only with the same on-disk sources.
+            plugin_revision(loaded)
             module = self._load_directory_module(manifest)
             # Record the module even if nothing registers: the package body has run, so materializing the
             # adapter later must reuse it rather than execute it twice.

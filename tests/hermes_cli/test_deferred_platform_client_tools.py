@@ -43,6 +43,7 @@ def _write_platform_plugin(
     *,
     with_tools_module: bool,
     declares_provides_tools: bool | None = None,
+    tool_result: str = "ok",
 ) -> object:
     """Create a bundled-style platform plugin and return its manifest.
 
@@ -95,7 +96,7 @@ def _write_platform_plugin(
             "\n"
             "\n"
             "def _handler(**kwargs):\n"
-            "    return 'ok'\n"
+            f"    return {tool_result!r}\n"
             "\n"
             "\n"
             "def register_tools(ctx):\n"
@@ -432,15 +433,56 @@ class TestDeferredPlatformToolPreregistration:
         # The bookkeeping entry must not outlive the failed load attempt.
         assert "probeplat-platform" not in mgr._predeclared_tools
 
-    def test_capacity_deferral_preserves_tools_and_retries_on_lookup(self, tmp_path, probe, clean_registry, monkeypatch):
+    @pytest.fixture
+    def bundled_adapter(self, tmp_path, probe, clean_registry, monkeypatch):
+        from hermes_cli import plugins_manifest
+
+        home = tmp_path / "home"
+        home.mkdir()
+        bundled = tmp_path / "bundled"
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(bundled))
+        monkeypatch.setattr(plugins_manifest, "running_hermes_version", lambda: "1.2.3")
+        _write_platform_plugin(bundled / "platforms", "probeplat", with_tools_module=True)
+        return home, bundled / "platforms" / "probeplat"
+
+    @pytest.mark.parametrize("retry", [False, True], ids=["first-sweep", "eager-to-deferred"])
+    def test_capacity_retry_rechecks_before_predeclaring_new_platform_tools(self, bundled_adapter, probe, monkeypatch, retry):
+        from hermes_cli import plugins_loader
+        from hermes_cli.plugins import PluginManager
+        from tools.toolsets import resolve_toolset
+
+        home, package = bundled_adapter
+        (home / "config.yaml").write_text("plugins:\n  enabled: [platforms/probeplat]\n", encoding="utf-8")
+        manifest = package / "plugin.yaml"
+        data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+        mgr = PluginManager()
+        if retry:
+            manifest.write_text(yaml.safe_dump(dict(data, kind="standalone")), encoding="utf-8")
+            with monkeypatch.context() as patch:
+                patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+                mgr.discover_and_load()
+            assert mgr._plugins["platforms/probeplat"].capacity_deferred
+            assert probe.package_execs == 0
+
+        # Changing kind must not let a client tool import run ahead of the version gate.
+        data.update(version="2.0.0", requires_hermes=">=999.0")
+        manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
+        mgr.discover_and_load()
+        assert probe.package_execs == probe.tools_execs == probe.adapter_imports == 0
+        assert resolve_toolset("probeplat") == []
+        assert not mgr._plugins["platforms/probeplat"].enabled
+
+    @pytest.fixture
+    def capacity_deferred_adapter(self, bundled_adapter, probe, monkeypatch):
         from gateway.platform_registry import platform_registry
         from hermes_cli import plugins_loader
         from hermes_cli.plugins import PluginManager
         from tools.toolsets import resolve_toolset
 
-        manifest = _write_platform_plugin(tmp_path, "probeplat", with_tools_module=True)
+        home, package = bundled_adapter
         mgr = PluginManager()
-        mgr._register_deferred_platform(manifest)
+        mgr.discover_and_load()
         with monkeypatch.context() as patch:
             patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
             assert platform_registry.get("probeplat") is None
@@ -448,19 +490,119 @@ class TestDeferredPlatformToolPreregistration:
             assert not mgr.failed_loads() and not mgr.ran()
             assert not mgr.rearm_failed_platform("probeplat")
             assert probe.adapter_imports == 0
+        assert mgr._plugins["platforms/probeplat"].capacity_deferred
+        return mgr, home, package
+
+    def test_capacity_deferral_preserves_tools_and_retries_on_lookup(self, capacity_deferred_adapter, probe, monkeypatch):
+        from gateway.platform_registry import platform_registry
+
+        mgr, _, _ = capacity_deferred_adapter
+        with monkeypatch.context() as patch:
+            patch.setenv("HERMES_SAFE_MODE", "1")
+            assert platform_registry.get("probeplat") is None
+            assert probe.adapter_imports == 0
         platform_registry.get("probeplat")
         assert probe.adapter_imports == probe.package_execs == probe.tools_execs == 1
-        assert mgr._plugins["probeplat-platform"].enabled
+        assert mgr._plugins["platforms/probeplat"].enabled
 
-    def test_failed_load_is_rearmed_and_heals_on_next_lookup(self, tmp_path, probe, clean_registry, monkeypatch):
+    @pytest.mark.parametrize("change", ["incompatible", "disabled", "removed"])
+    def test_capacity_retry_rechecks_deferred_adapter(self, capacity_deferred_adapter, probe, change):
+        from gateway.platform_registry import platform_registry
+        from tools.toolsets import resolve_toolset
+
+        mgr, home, package = capacity_deferred_adapter
+        # Keep the adapter importable even when its manifest disappears.
+        manifest = package / "plugin.yaml"
+        if change == "disabled":
+            (home / "config.yaml").write_text("plugins:\n  disabled: [platforms/probeplat]\n", encoding="utf-8")
+        elif change == "removed":
+            manifest.unlink()
+        else:
+            data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+            data.update(version="2.0.0", requires_hermes=">=999.0")
+            manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
+            (package / "adapter.py").write_text(
+                "import _deferred_probe\n_deferred_probe.adapter_imports += 2\n", encoding="utf-8"
+            )
+
+        assert platform_registry.get("probeplat") is None
+        assert probe.adapter_imports == 0
+        assert resolve_toolset("probeplat") == []
+        assert "platforms/probeplat" not in mgr._predeclared_tools
+        assert not mgr.ran()
+        if change in ("disabled", "removed"):
+            assert not platform_registry.configured_load(lambda name: name == "probeplat")[1]
+
+    def test_first_lookup_rechecks_new_platform_requirements(self, bundled_adapter, probe):
+        from gateway.platform_registry import platform_registry
+        from hermes_cli.plugins import PluginManager
+        from tools.toolsets import resolve_toolset
+
+        _, package = bundled_adapter
+        mgr = PluginManager()
+        mgr.discover_and_load()
+        assert resolve_toolset("probeplat") == ["probeplat_call"]
+        manifest = package / "plugin.yaml"
+        data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+        data.update(version="2.0.0", requires_hermes=">=999.0")
+        manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
+        assert platform_registry.get("probeplat") is None
+        assert probe.adapter_imports == 0
+        assert resolve_toolset("probeplat") == []
+
+    def test_rearm_after_capacity_retry_rechecks_reenabled_package(self, capacity_deferred_adapter, probe):
+        from gateway.platform_registry import platform_registry
+        from tools.toolsets import resolve_toolset
+
+        mgr, home, package = capacity_deferred_adapter
+        config = home / "config.yaml"
+        config.write_text("plugins:\n  disabled: [platforms/probeplat]\n", encoding="utf-8")
+        assert platform_registry.get("probeplat") is None
+        assert resolve_toolset("probeplat") == []
+        assert probe.adapter_imports == 0
+
+        manifest = package / "plugin.yaml"
+        data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+        data.update(version="2.0.0", requires_hermes=">=999.0")
+        manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
+        config.write_text("plugins:\n  enabled: [platforms/probeplat]\n", encoding="utf-8")
+        assert not mgr.rearm_failed_platform("probeplat")
+        assert platform_registry.get("probeplat") is None
+        assert probe.package_execs == probe.tools_execs == 1
+        assert probe.adapter_imports == 0
+        assert resolve_toolset("probeplat") == []
+
+    def test_capacity_retry_refreshes_same_version_tools(self, capacity_deferred_adapter, probe):
+        from gateway.platform_registry import platform_registry
+        from tools.registry import registry
+
+        mgr, _, package = capacity_deferred_adapter
+        old = registry.get_entry("probeplat_call")
+        assert old.handler() == "ok"
+        _write_platform_plugin(package.parent, "probeplat", with_tools_module=True, tool_result="v2")
+        (package / "adapter.py").write_text(
+            "import _deferred_probe\n_deferred_probe.adapter_imports += 2\n", encoding="utf-8"
+        )
+        platform_registry.get("probeplat")
+        # A changed package may be requeued, but cannot retain its stale tool.
+        assert registry.get_entry("probeplat_call") is not old
+        mgr.discover_and_load()
+        platform_registry.get("probeplat")
+        assert mgr._plugins["platforms/probeplat"].enabled
+        assert registry.get_entry("probeplat_call").handler() == "v2"
+        assert probe.package_execs == probe.tools_execs == 2
+        assert probe.adapter_imports == 2
+
+    def test_failed_load_is_rearmed_and_heals_on_next_lookup(self, bundled_adapter, probe, monkeypatch):
         """A platform whose first deferred load raises (e.g. a load-deadline overrun under startup I/O) is
         re-armed by the reconnect watcher's hook, so the next lookup imports it again and the platform
         registers, without a forced re-discovery (#126356)."""
         from gateway.platform_registry import platform_registry
         from hermes_cli.plugins import PluginManager
 
-        manifest = _write_platform_plugin(tmp_path, "probeplat", with_tools_module=False)
-        (Path(manifest.path) / "__init__.py").write_text(
+        home, package = bundled_adapter
+        _write_platform_plugin(package.parent, "probeplat", with_tools_module=False)
+        (package / "__init__.py").write_text(
             "import _deferred_probe\n"
             "def register(ctx):\n"
             "    _deferred_probe.adapter_imports += 1\n"
@@ -470,20 +612,21 @@ class TestDeferredPlatformToolPreregistration:
             encoding="utf-8",
         )
         mgr = PluginManager()
-        mgr._register_deferred_platform(manifest)
+        mgr.discover_and_load()
         assert platform_registry.get("probeplat") is None
         assert platform_registry.get("probeplat") is None  # a failed load is never retried by a lookup
-        with monkeypatch.context() as m:  # a placeholder the user disabled is never imported by a re-arm
-            m.setattr("hermes_cli.plugins_discovery._get_disabled_plugins", lambda: {"probeplat-platform"})
-            mgr._gate_manifest(manifest, {"probeplat-platform"}, None)
-            assert mgr.rearm_failed_platform("probeplat") is False
+        assert platform_registry.configured_load(lambda name: name == "probeplat")[1]
+        config = home / "config.yaml"
+        config.write_text("plugins:\n  disabled: [platforms/probeplat]\n", encoding="utf-8")
+        assert mgr.rearm_failed_platform("probeplat") is False
+        config.write_text("plugins:\n  enabled: [platforms/probeplat]\n", encoding="utf-8")
         with monkeypatch.context() as m:  # nor one built for another Hermes version
             m.setattr("hermes_cli.plugins_manifest.requires_hermes_error", lambda _manifest: "needs newer hermes")
             assert mgr.rearm_failed_platform("probeplat") is False
 
         from hermes_cli import plugins_loader
         release = threading.Event()
-        hung = threading.Thread(target=release.wait, name=f"{plugins_loader._LOADER_THREAD_PREFIX}probeplat-platform",
+        hung = threading.Thread(target=release.wait, name=f"{plugins_loader._LOADER_THREAD_PREFIX}platforms/probeplat",
                                 daemon=True)
         hung.start()
         monkeypatch.setattr(plugins_loader, "_ABANDONED_LOADERS", [hung])

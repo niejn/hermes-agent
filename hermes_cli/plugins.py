@@ -24,7 +24,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Literal, Mapping, Optional, Set, Tuple, Union
 
 from hermes_constants import (
     PROFILE_ID_RE, get_hermes_home, get_process_hermes_home, hermes_home_key, named_profile_is_deleted,
@@ -45,14 +45,15 @@ from hermes_cli.plugins_manifest import (
     manifest_key, parse_manifest_file, resolve_module_origin, resolve_plugin_load_order, validate_config_schema,
 )
 from hermes_cli.plugins_discovery import (
-    ENTRY_POINTS_GROUP, _get_disabled_plugins, _get_enabled_plugins, collect_directory_manifests,
+    ENTRY_POINTS_GROUP, ManifestGate, _get_disabled_plugins, _get_enabled_plugins, collect_directory_manifests,
     discover_entrypoint_manifests, gate_manifest, plugin_discovery_suppressed, plugin_tree_signature,
     resolve_manifest_winners, scan_directory,
 )
 from hermes_cli.plugins_loader import (
     DiscoveryLock, PluginHomeMoved, PluginLoaderMixin, _BARE_MODULE_SCOPE, _MODULE_NAMESPACE_LOCK, _NS_PARENT, _evict_modules,
-    _plugin_home_scope, _serialized_replacement, evict_home_modules, in_plugin_load_worker,
+    _plugin_home_scope, _serialized_replacement, evict_home_modules, hermes_fit_error, in_plugin_load_worker,
 )
+from hermes_cli.plugins_revision import plugin_revision
 from hermes_cli.plugins_dispatch import (
     HERMES_EVENT_NAMESPACE, PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START,
     SYSTEM_PROMPT_SECTION_POSITIONS, _EVENT_EMIT_DEPTH_CAP, _EVENT_PENDING_CAP,
@@ -525,39 +526,87 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         if reloaded_keys:
             self._notify_plugins_reloaded(reloaded_keys)
 
+    def _retry_candidates(self, pending: list[str]) -> dict[str, tuple[PluginManifest, ManifestGate]]:
+        """Read the current winners and policy under the discovery lock and the owner's home."""
+        winners = self._installed_manifests = self._winning_manifests()
+        disabled, enabled = _get_disabled_plugins(), _get_enabled_plugins()
+        keys = frozenset(winners)
+        return {key: (m, gate_manifest(m, disabled, enabled, keys))
+                for key in pending if (m := winners.get(key)) is not None}
+
+    @staticmethod
+    def _platform_loading_paused() -> bool:
+        from agent.safe_worker_policy import safe_worker_enabled
+        return env_var_enabled("HERMES_SAFE_MODE") or safe_worker_enabled() or plugin_discovery_suppressed()
+
+    def _retry_deferred_platform(self, key: str, previous: LoadedPlugin) -> Literal["admit", "withdraw", "pending"]:
+        """Only an unchanged, still-admitted adapter can consume the existing in-flight lease."""
+        candidate = self._retry_candidates([key]).get(key)
+        reason = None
+        if candidate is not None:
+            manifest, verdict = candidate
+            if verdict.action != "placeholder":
+                reason = hermes_fit_error(manifest)
+            if (verdict.action in ("defer", "load") and manifest == previous.manifest and not reason
+                    and (previous.module is None or previous.revision == plugin_revision(LoadedPlugin(manifest)))):
+                return "admit"
+
+        # A changed registration must not inherit the old client tools or package. Disposing the
+        # lease cancels this lookup. Issuing a new lease here would capture the in-flight old
+        # loader as its predecessor and resurrect it on unload, so let ordinary discovery re-route it.
+        self.unload(key)
+        self._predeclared_tools.pop(key, None)
+        module = self._predeclared_modules.pop(key, None)
+        if module is not None and sys.modules.get(module.__name__) is module:
+            _evict_modules(module.__name__)
+        if candidate is not None:
+            manifest, verdict = candidate
+            if verdict.action == "placeholder":
+                self._route_manifest(manifest, verdict)
+            else:
+                self._plugins[key] = LoadedPlugin(
+                    manifest, error=reason or "plugin changed before deferred import", capacity_deferred=not reason,
+                )
+                return "pending"
+        return "withdraw"
+
     def _retry_capacity_deferred(self, pending_keys: list[str]) -> frozenset[str]:
-        """Re-resolve fresh manifests for capacity-deferred keys and retry under the discovery lock.
-        Already-loaded plugins stay untouched; lazy adapters retry on lookup."""
+        """Retry each unstarted key at most once. A preceding register() may have changed the
+        next winner, its dependencies, or its opt-in, so never carry admission across plugin code."""
         activated: set[str] = set()
         self._sweep_finished = False  # guard inline re-entry, including deadline-disabled imports
         try:
-            winners = self._installed_manifests = self._winning_manifests()
-            disabled, enabled = _get_disabled_plugins(), _get_enabled_plugins()
-            keys = frozenset(winners)
-            to_load: dict[str, PluginManifest] = {}
-            for key in pending_keys:
-                manifest = winners.get(key)
-                if manifest is None:
-                    self._plugins.pop(key, None)
-                    continue
-                if self._gate_manifest(manifest, disabled, enabled, keys):
-                    to_load[key] = manifest
-                elif (
-                    manifest.kind != "model-provider"
-                    and (loaded := self._plugins.get(key)) is not None
-                    and loaded.enabled
-                    and not loaded.deferred
-                ):
-                    activated.add(key)
-            if to_load:
-                satisfied = {k: p.manifest for k, p in self._plugins.items() if p.enabled}
-                for key in resolve_plugin_load_order(to_load, satisfied=satisfied):
-                    manifest = to_load[key]
+            while pending_keys:
+                candidates = self._retry_candidates(pending_keys)
+                for missing in set(pending_keys) - candidates.keys():
+                    self._plugins.pop(missing, None)
+                # Policy-only decisions do not run any plugin code and can share this scan.
+                for key, (manifest, verdict) in list(candidates.items()):
+                    if verdict.action == "placeholder":
+                        self._route_manifest(manifest, verdict)
+                        del candidates[key]
+                if not candidates:
+                    break
+                pending_keys = list(candidates)
+                # As in a full sweep, route non-ordered kinds before the dependency pass.
+                key = next((k for k, (_, gate) in candidates.items() if gate.action != "load"), None)
+                if key is None:
+                    satisfied = {k: p.manifest for k, p in self._plugins.items() if p.enabled}
+                    ordered = resolve_plugin_load_order({k: m for k, (m, _) in candidates.items()}, satisfied=satisfied)
+                    key = ordered[0]
+                pending_keys.remove(key)
+                manifest, verdict = candidates[key]
+                if self._route_manifest(manifest, verdict):
                     self._warn_python_dependencies(manifest)
                     self._validate_plugin_config_schema(manifest)
                     self._load_plugin(manifest)
-                    if (loaded := self._plugins.get(key)) is not None and loaded.enabled and not loaded.deferred:
-                        activated.add(key)
+                loaded = self._plugins.get(key)
+                if loaded is not None and loaded.capacity_deferred:
+                    # All deadline workers share the same slots. Leave the rest pending until
+                    # the next call rather than rescanning the whole tree for each refusal.
+                    break
+                if loaded is not None and loaded.enabled and not loaded.deferred:
+                    activated.add(key)
             if activated:
                 self._refresh_secret_sources_after_discovery()
         finally:
@@ -733,7 +782,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         """Route one winning manifest per :func:`gate_manifest`: load now, defer, or record as
         skipped (introspection-only placeholder). Returns True only for plugins that go through the
         dependency-ordered load pass."""
-        verdict = gate_manifest(manifest, disabled, enabled, keys)
+        return self._route_manifest(manifest, gate_manifest(manifest, disabled, enabled, keys))
+
+    def _route_manifest(self, manifest: PluginManifest, verdict: ManifestGate) -> bool:
         if manifest.kind == "platform" and verdict.action in {"load", "load_now", "defer"}:
             note_loaded_plugin_env(manifest)  # reload_env's known set, also after an in-process install
         if verdict.action == "load":
