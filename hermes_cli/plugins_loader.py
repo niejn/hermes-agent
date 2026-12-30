@@ -299,7 +299,9 @@ class _FrozenPackage:
                 sys.path_importer_cache.pop(key, None)
 
     def find_spec(self, fullname: str, target: Any = None) -> importlib.machinery.ModuleSpec | None:
-        relative = fullname[len(self.name):].lstrip(".").replace(".", "/")
+        if fullname != self.name and not fullname.startswith(self.name + "."):
+            return None
+        relative = fullname[len(self.name) + 1:].replace(".", "/")
         prefix = f"{relative}/" if relative else ""
         init = prefix + "__init__.py"
         package = init in self.sources
@@ -341,12 +343,17 @@ def _import_frozen(directory: Path, name: str, sources: dict[str, bytes]) -> typ
             return current
         _ensure_parents(name)
         archive = _FrozenPackage(directory, name, sources)
-        spec = archive.find_spec(name)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot load plugin {name}")
-        module = importlib.util.module_from_spec(spec)
-        vars(module)["__plugin_archive__"] = archive
-        sys.modules[name] = module
+        try:
+            spec = archive.find_spec(name)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load plugin {name}")
+            module = importlib.util.module_from_spec(spec)
+            vars(module)["__plugin_archive__"] = archive
+            sys.modules[name] = module
+        except BaseException:
+            # Until publication, _evict_modules cannot find the archive to release its paths.
+            archive.discard()
+            raise
         try:
             spec.loader.exec_module(module)
         except BaseException:

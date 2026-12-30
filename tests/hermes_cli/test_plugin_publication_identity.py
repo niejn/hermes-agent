@@ -3,6 +3,8 @@
 import base64
 import hashlib
 import json
+import sys
+from importlib.machinery import PathFinder
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,32 @@ from hermes_cli import plugins, plugins_loader
 from hermes_cli.plugins_revision import activate_published, published_sources, reconcile_publications
 from pm.store import tree_digest
 from tools.registry import registry
+
+
+def test_failed_module_creation_releases_frozen_import_path(tmp_path, monkeypatch):
+    (tmp_path / "__init__.py").touch()
+
+    def refuse_creation(self, spec):
+        raise ImportError("module creation refused")
+
+    monkeypatch.setattr(plugins_loader._FrozenSource, "create_module", refuse_creation)
+    with pytest.raises(ImportError, match="module creation refused"):
+        plugins_loader.load_package(tmp_path, "frozen_refused", category=True)
+    assert not any(key.startswith(str(tmp_path)) for key in sys.path_importer_cache)
+
+
+def test_frozen_import_path_only_resolves_its_own_package(tmp_path):
+    (tmp_path / "__init__.py").touch()
+    (tmp_path / "helper.py").touch()
+    package = plugins_loader.load_package(tmp_path, "frozen_owner", category=True)
+    try:
+        name = package.__name__
+        assert PathFinder.find_spec(name + ".helper", package.__path__) is not None
+        other = name.replace("owner", "other")
+        assert PathFinder.find_spec(other + ".helper", package.__path__) is None
+        assert PathFinder.find_spec(name + "helper", package.__path__) is None
+    finally:
+        plugins_loader._evict_modules(package.__name__)
 
 
 def _publish(root: Path, name: str, version: int, extra: str = "", *, requires: str = "") -> None:
