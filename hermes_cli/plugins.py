@@ -53,6 +53,7 @@ from hermes_cli.plugins_loader import (
     PluginHomeMoved, PluginLoaderMixin, _BARE_MODULE_SCOPE, _MODULE_NAMESPACE_LOCK, _NS_PARENT, _evict_modules,
     _plugin_home_scope, _serialized_replacement, evict_home_modules, in_plugin_load_worker,
 )
+from hermes_cli.plugins_revision import ReloadFailure, ReloadResult
 from hermes_cli.plugins_dispatch import (
     HERMES_EVENT_NAMESPACE, PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START,
     SYSTEM_PROMPT_SECTION_POSITIONS, _EVENT_EMIT_DEPTH_CAP, _EVENT_PENDING_CAP,
@@ -327,6 +328,8 @@ class LoadedPlugin:
     dependencies_read_on: Optional[tuple[str, ...]] = None  # the sys.path that verdict was read under
     revision: Optional[str] = None  # plugins_revision.plugin_revision: its code as this load read it
     publication: tuple[int, str] | None = None
+    reload_failure: ReloadFailure | None = None
+    latest_reload: tuple[int, str] | None = None
 
 
 def _resolve_hook_callback_timeout() -> float:
@@ -575,7 +578,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                 return False
             return all(r.kind in {"tool", "tool_override_policy"} for r in self._ownership_ledger.get(key, ()))
 
-    def reload_changed_plugins(self, keys: set[str]) -> set[str]:
+    def reload_changed_plugins(self, keys: set[str], *, automatic: bool = False) -> set[str]:
         """Replace approved directory tool sets, keeping unrelated registrations and active calls."""
         from hermes_cli.plugins_revision import publication_versions
 
@@ -594,27 +597,42 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                 request = (key, versions[key])
                 attempt = Future()
                 with self._discovery_lock:
+                    active = self._plugins.get(key)
+                    if active is None or active.publication == versions[key]:
+                        continue
+                    failure = active.reload_failure
+                    if automatic and failure is not None and failure.blocks(versions[key]):
+                        continue
                     pending = self._reload_requests.setdefault(request, attempt)
+                    if pending is attempt:
+                        # Generation numbers restart on reinstall. Order by admission, not magnitude.
+                        active.latest_reload = versions[key]
                 if pending is not attempt:
                     if pending.result():
                         switched.add(key)
                     continue
+                result = ReloadResult.REJECTED
                 try:
-                    if self._replace_tool_plugin(key, manifests, versions[key]):
+                    result = self._replace_tool_plugin(key, manifests, versions[key])
+                    if result is ReloadResult.ACTIVATED:
                         switched.add(key)
                         notify.add(key)
                 except (Exception, SystemExit):
                     logger.warning("Plugin %s could not be replaced, keeping its current activation", key,
                                    exc_info=_PLUGINS_DEBUG)
                 finally:
-                    attempt.set_result(key in switched)
                     with self._discovery_lock:
+                        if key not in switched and self._plugins.get(key) is active and active.latest_reload == versions[key]:
+                            active.reload_failure = ReloadFailure.record(
+                                versions[key], active.reload_failure, transient=result is ReloadResult.UNREADABLE,
+                            )
                         self._reload_requests.pop(request)
+                    attempt.set_result(key in switched)
         if notify:
             self._notify_plugins_reloaded(sorted(notify))
         return switched
 
-    def _replace_tool_plugin(self, key: str, manifests: dict, version: tuple[int, str]) -> bool:
+    def _replace_tool_plugin(self, key: str, manifests: dict, version: tuple[int, str]) -> ReloadResult:
         from dataclasses import replace
         from uuid import uuid4
 
@@ -628,18 +646,18 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         root = self.owner_home / "plugins" / key
         with self._discovery_lock:
             if not self.can_reload_tools(key):
-                return False
+                return ReloadResult.REJECTED
             old = self._plugins[key]
             if old.publication == version or old.module is None:
-                return False
+                return ReloadResult.REJECTED
             if replace(old.manifest, version=manifest.version, description=manifest.description) != manifest:
-                return False
+                return ReloadResult.REJECTED
             prior = list(self._ownership_ledger[key])
             entries = {name: registry.snapshot_registration(name, scope=self.scope_key)
                        for name in old.tools_registered}
             previous_name = old.module.__name__
             if any(e is None or registry._plugin_owner_of(e.handler) != previous_name for e in entries.values()):
-                return False
+                return ReloadResult.REJECTED
             # A failed register() can leave module globals mutated. Never reuse that module on retry.
             module_name = f"{self._policy_module_name(manifest)}__attempt_{uuid4().hex}"
 
@@ -651,10 +669,15 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                                       frozenset(manifests)).action == "load"
                     and tree_digest(root) == version[1] and publication_versions(self.owner_home).get(key) == version)
 
-        if not approved():
-            return False
-        revision = reload_revision(root)
-        _scan_plugin_tree(root, key, force=False)
+        # Retry only I/O that failed before executing candidate code. Even an
+        # OSError from import/register may follow an irreversible side effect.
+        try:
+            if not approved():
+                return ReloadResult.REJECTED
+            revision = reload_revision(root)
+            _scan_plugin_tree(root, key, force=False)
+        except OSError:
+            return ReloadResult.UNREADABLE
         ctx = _ToolReloadContext(manifest, self, entries)
 
         def prepare():
@@ -675,8 +698,10 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         try:
             if (ctx.refused or ctx.pending.keys() != entries.keys() or not all(r.active for r in ctx.pending.values())
                     or not approved()):
-                return False
-            return self._publish_tool_replacement(key, old, loaded, ctx, prior)
+                return ReloadResult.REJECTED
+            if self._publish_tool_replacement(key, old, loaded, ctx, prior):
+                return ReloadResult.ACTIVATED
+            return ReloadResult.REJECTED
         finally:
             if self._plugins.get(key) is not loaded:
                 _evict_modules(candidate.__name__)

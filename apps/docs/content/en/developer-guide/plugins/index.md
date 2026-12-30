@@ -3557,8 +3557,11 @@ requires a fresh activation. Check both the backend and gateway outcome.
 
 An explicit update requests activation. A background check after startup catches missed
 notifications. Editing an installed file does not publish a new generation. Use a fresh
-install to publish it. A failed replacement keeps the previous registrations. Keep
-registration free of external side effects because the host cannot undo them.
+install to publish it. A failed replacement keeps the previous registrations.
+If the host cannot read the candidate during preflight, automatic checks retry after
+one minute and double the delay up to 15 minutes. Once import or registration fails,
+the running manager waits for an explicit activation request or another published
+version. Keep registration free of external side effects because the host cannot undo them.
 
 Version isolation covers Python source loaded by package-relative imports. It does not
 freeze a file reopened by path, an external service, a native extension or a process
