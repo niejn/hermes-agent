@@ -269,10 +269,15 @@ def validate_config_schema(plugin_id: str, schema: Mapping, settings: Mapping) -
     return warnings
 
 
-def resolve_plugin_load_order(manifests: Mapping[str, PluginManifest]) -> list[str]:
+def resolve_plugin_load_order(
+    manifests: Mapping[str, PluginManifest],
+    *,
+    satisfied: Optional[Mapping[str, PluginManifest]] = None,
+) -> list[str]:
     """Return plugin keys in dependency order: B before A when A requires B; alphabetical ties. A cycle warns
     and falls back to alphabetical order for all; a missing dependency warns once but never removes the
-    dependent plugin (loads never hard-fail on advisory deps).
+    dependent plugin (loads never hard-fail on advisory deps). *satisfied* names already-loaded plugins
+    whose presence satisfies ``requires_plugins`` without adding their edges or cycles to this graph.
 
     See #64165.
     """
@@ -282,6 +287,12 @@ def resolve_plugin_load_order(manifests: Mapping[str, PluginManifest]) -> list[s
     for k in keys:
         if manifests[k].name:
             by_name.setdefault(manifests[k].name, k)
+    satisfied_ids: set[str] = set()
+    if satisfied:
+        for k, m in satisfied.items():
+            satisfied_ids.add(k)
+            if m.name:
+                satisfied_ids.add(m.name)
     edges: dict[str, set[str]] = {k: set() for k in keys}
     for k in keys:
         for dep in manifests[k].requires_plugins:
@@ -290,6 +301,8 @@ def resolve_plugin_load_order(manifests: Mapping[str, PluginManifest]) -> list[s
                 continue
             resolved = dep_id if dep_id in manifests else by_name.get(dep_id)
             if resolved is None:
+                if dep_id in satisfied_ids:
+                    continue
                 logger.warning(
                     "Plugin %s requires plugin '%s' which is not enabled/"
                     "installed; loading anyway (probe availability at runtime "

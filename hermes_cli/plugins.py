@@ -513,10 +513,10 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             if self._discovered and not force:
                 if not self._sweep_finished or env_var_enabled("HERMES_SAFE_MODE"):
                     return
-                pending = [p.manifest for p in self._plugins.values() if p.capacity_deferred and not p.deferred]
-                if not pending:
+                pending_keys = [k for k, p in self._plugins.items() if p.capacity_deferred and not p.deferred]
+                if not pending_keys:
                     return
-                new_keys = self._retry_capacity_deferred(pending)
+                new_keys = self._retry_capacity_deferred(pending_keys)
                 reloaded_keys = []
             else:
                 new_keys, reloaded_keys = self._discovery_sweep(force)
@@ -525,20 +525,39 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         if reloaded_keys:
             self._notify_plugins_reloaded(reloaded_keys)
 
-    def _retry_capacity_deferred(self, pending: list[PluginManifest]) -> frozenset[str]:
-        """Retry in original load order under the discovery lock. Lazy adapters retry on lookup."""
-        activated = set()
+    def _retry_capacity_deferred(self, pending_keys: list[str]) -> frozenset[str]:
+        """Re-resolve fresh manifests for capacity-deferred keys and retry under the discovery lock.
+        Already-loaded plugins stay untouched; lazy adapters retry on lookup."""
+        activated: set[str] = set()
         self._sweep_finished = False  # guard inline re-entry, including deadline-disabled imports
         try:
+            winners = self._installed_manifests = self._winning_manifests()
             disabled, enabled = _get_disabled_plugins(), _get_enabled_plugins()
-            keys = frozenset(self._installed_manifests or self._plugins)
-            for manifest in pending:
+            keys = frozenset(winners)
+            to_load: dict[str, PluginManifest] = {}
+            for key in pending_keys:
+                manifest = winners.get(key)
+                if manifest is None:
+                    self._plugins.pop(key, None)
+                    continue
                 if self._gate_manifest(manifest, disabled, enabled, keys):
-                    self._load_plugin(manifest)
-                key = manifest_key(manifest)
-                loaded = self._plugins[key]
-                if loaded.enabled and not loaded.deferred:
+                    to_load[key] = manifest
+                elif (
+                    manifest.kind != "model-provider"
+                    and (loaded := self._plugins.get(key)) is not None
+                    and loaded.enabled
+                    and not loaded.deferred
+                ):
                     activated.add(key)
+            if to_load:
+                satisfied = {k: p.manifest for k, p in self._plugins.items() if p.enabled}
+                for key in resolve_plugin_load_order(to_load, satisfied=satisfied):
+                    manifest = to_load[key]
+                    self._warn_python_dependencies(manifest)
+                    self._validate_plugin_config_schema(manifest)
+                    self._load_plugin(manifest)
+                    if (loaded := self._plugins.get(key)) is not None and loaded.enabled and not loaded.deferred:
+                        activated.add(key)
             if activated:
                 self._refresh_secret_sources_after_discovery()
         finally:
