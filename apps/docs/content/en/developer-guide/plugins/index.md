@@ -3572,3 +3572,7 @@ version. Keep registration free of external side effects because the host cannot
 Version isolation covers Python source loaded by package-relative imports. It does not
 freeze a file reopened by path, an external service, a native extension or a process
 started by the plugin. Store version-dependent data separately when old calls need it.
+
+Hosted provider proxies pin Python source and manifests when discovered. Other resource files
+are copied on first use. If a resource disappears or its file metadata changes before that copy,
+the old proxy can fail its first call. Obtain a fresh provider profile after the update.

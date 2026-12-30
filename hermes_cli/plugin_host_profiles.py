@@ -81,7 +81,9 @@ def is_hosted_profile(profile: Any) -> bool:
 
 
 class HostedRevision:
-    """Keep code for a held proxy even when its first call happens after an upgrade."""
+    """Pin Python and manifests for a held proxy. Other resources are copied on
+    first use and a detected change aborts the call to avoid mixing revisions.
+    """
 
     def __init__(self, directory: Path):
         import stat

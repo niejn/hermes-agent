@@ -567,3 +567,20 @@ def test_a_recalled_plugin_is_withdrawn_even_when_its_code_is_missing(plugin, mo
     monkeypatch.setattr(providers, "_plugin_recalled", lambda _dir: True)
     _forced_sweep()
     assert providers.get_provider_profile("demo-provider") is None
+
+
+def test_held_hosted_revision_rejects_changed_resources_before_first_call(tmp_path):
+    from hermes_cli.plugin_host_profiles import HostedRevision
+
+    directory = tmp_path / "demo"
+    directory.mkdir()
+    (directory / "__init__.py").write_text("VERSION = 1")
+    resource = directory / "data.json"
+    resource.write_bytes(b"[]")
+    held = HostedRevision(directory)
+    resource.write_bytes(b"[2]")
+    with pytest.raises(OSError, match="resource changed before first call"):
+        held.for_call(str(directory), held.digest)
+    current = HostedRevision(directory)
+    restored = Path(current.for_call(str(directory), current.digest))
+    assert (restored / "data.json").read_bytes() == b"[2]"
