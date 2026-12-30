@@ -70,7 +70,7 @@ from hermes_cli.plugins_state import (
     _plugin_relative_segments, _plugin_settings_entry, save_plugin_setting,
 )
 # PluginContext lives in plugins_context.py; this facade stays its public import path.
-from hermes_cli.plugins_context import PluginContext, _UNSET, _ignore_after_abandoned_load
+from hermes_cli.plugins_context import PluginContext, _ToolReloadContext, _UNSET, _ignore_after_abandoned_load
 
 
 def get_bundled_plugins_dir() -> Path:
@@ -253,59 +253,6 @@ def _retire_tool_module(module: types.ModuleType, entries: dict) -> None:
 
     for entry in entries.values():
         weakref.finalize(entry.handler, release).atexit = False
-
-
-class _ToolReloadContext(PluginContext):
-    """Collect registrations on the real context without exposing a half-installed tool set."""
-
-    def __init__(self, manifest: PluginManifest, manager: PluginManager, entries: dict):
-        super().__init__(manifest, manager)
-        self.entries = entries
-        self.pending: dict[str, PluginRegistration] = {}
-        self.refused = False
-        self.closed = False
-
-    @staticmethod
-    def _same_contract(previous, bound: dict) -> bool:
-        # Mirror ToolRegistry's normalization. Dynamic validation or availability callbacks
-        # cannot be proven equivalent across imports, so they require fresh activation.
-        return (previous.toolset == bound["toolset"] and previous.schema == bound["schema"]
-                and previous.check_fn is bound["check_fn"] and previous.is_async == bound["is_async"]
-                and previous.requires_env == (bound["requires_env"] or [])
-                and previous.emoji == bound["emoji"]
-                and previous.description == (bound["description"] or bound["schema"].get("description", ""))
-                and previous.strict_args == bound["strict_args"] and previous.validate_args is bound["validate_args"]
-                and bound["default_platforms"] is not None
-                and previous.default_platforms == frozenset(map(str, bound["default_platforms"])))
-
-    def _stage_registration(self, method, *args, **kwargs):
-        from inspect import signature
-
-        if self.closed or method.__name__ != "register_tool":
-            self.refused = True
-            raise ValueError("Hot replacement requires a tool-only plugin")
-        call = signature(method).bind(self, *args, **kwargs)
-        call.apply_defaults()
-        bound = call.arguments
-        name = bound["name"]
-        previous = self.entries.get(name)
-        if (previous is None or name in self.pending or bound.get("override")
-                or not self._same_contract(previous, bound)
-                or not callable(bound["handler"])):
-            self.refused = True
-            raise ValueError("A changed tool interface requires a fresh activation")
-
-        def publish():
-            actual = method(self, *args, **kwargs)
-            if actual is None:
-                raise ValueError("Tool replacement was refused")
-            handle.release = actual.dispose
-            handle.publish = None
-
-        handle = PluginRegistration("tool", name, lambda: None, plugin_key=self.plugin_id, publish=publish)
-        self.pending[name] = handle
-        self._staged.append(handle)
-        return handle
 
 
 @dataclass
@@ -822,11 +769,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         return frozenset(activated)
 
     def _discovery_sweep(self, force: bool) -> tuple[frozenset[str], list[str]]:
-        # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
-        # (boot: everything; a mid-run install/enable: just the newcomer), keyed on the pre-sweep set.
-        # ``on_plugins_reloaded`` reports previously-loaded plugins that were activated again or unloaded
-        # so live adapters re-wire even when no newcomer appeared (#166360). Each activation has its own
-        # record; the module may be reused (unchanged SDK package) or absent (plugin host).
+        # Compare activations: SDK modules can be reused and hosted plugins have none.
         loaded_before = {k: p for k, p in self._plugins.items() if not p.error and not p.deferred}
         # Read before the scan: a tree that moves while the sweep runs differs at the next compare.
         signature = plugin_tree_signature()
@@ -842,9 +785,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
             self._discovered = self._sweep_finished = True
             return frozenset(), []
-        # Flag set up front as a re-entrancy guard (register() can trigger discovery again) but
-        # reset on failure so a failed scan is NOT cached as "discovered with an empty registry"
-        # — callers swallow the exception and would be stranded on the early return above.
+        # Guard register() re-entry, but never cache a failed scan as an empty registry.
         self._discovered = True
         self._sweep_finished = False
         try:
@@ -858,9 +799,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # auth plugin's provider does not stay live process-wide until restart. See #91701.
             self._evict_stale_persistent_registrations()
             self._drop_stopped_hosted_objects()
-            # load_hermes_dotenv() ran at import, before plugin secret sources existed: re-pull.
-            # Plugin secret sources register during discover; the initial load_hermes_dotenv() already
-            # ran at import time. Re-pull so the first process sees plugin backends (tracking #64177).
+            # The initial dotenv load ran before plugins registered their secret sources.
             self._refresh_secret_sources_after_discovery()
             if force:
                 # config.yaml shell hooks / outbound webhooks live in ``_hooks`` but are

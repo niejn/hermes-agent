@@ -1375,3 +1375,56 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
 
 # Every mutating entry point plugins reach through ``ctx`` during register(), mixins included.
 ignore_registrars_after_abandoned_load(PluginContext)
+
+
+class _ToolReloadContext(PluginContext):
+    """Collect registrations on the real context without exposing a half-installed tool set."""
+
+    def __init__(self, manifest: PluginManifest, manager: PluginManager, entries: dict):
+        super().__init__(manifest, manager)
+        self.entries = entries
+        self.pending: dict[str, PluginRegistration] = {}
+        self.refused = False
+        self.closed = False
+
+    @staticmethod
+    def _same_contract(previous, bound: dict) -> bool:
+        # Mirror ToolRegistry's normalization. Dynamic validation or availability callbacks
+        # cannot be proven equivalent across imports, so they require fresh activation.
+        return (previous.toolset == bound["toolset"] and previous.schema == bound["schema"]
+                and previous.check_fn is bound["check_fn"] and previous.is_async == bound["is_async"]
+                and previous.requires_env == (bound["requires_env"] or [])
+                and previous.emoji == bound["emoji"]
+                and previous.description == (bound["description"] or bound["schema"].get("description", ""))
+                and previous.strict_args == bound["strict_args"] and previous.validate_args is bound["validate_args"]
+                and bound["default_platforms"] is not None
+                and previous.default_platforms == frozenset(map(str, bound["default_platforms"])))
+
+    def _stage_registration(self, method, *args, **kwargs):
+        from inspect import signature
+
+        if self.closed or method.__name__ != "register_tool":
+            self.refused = True
+            raise ValueError("Hot replacement requires a tool-only plugin")
+        call = signature(method).bind(self, *args, **kwargs)
+        call.apply_defaults()
+        bound = call.arguments
+        name = bound["name"]
+        previous = self.entries.get(name)
+        if (previous is None or name in self.pending or bound.get("override")
+                or not self._same_contract(previous, bound)
+                or not callable(bound["handler"])):
+            self.refused = True
+            raise ValueError("A changed tool interface requires a fresh activation")
+
+        def publish():
+            actual = method(self, *args, **kwargs)
+            if actual is None:
+                raise ValueError("Tool replacement was refused")
+            handle.release = actual.dispose
+            handle.publish = None
+
+        handle = PluginRegistration("tool", name, lambda: None, plugin_key=self.plugin_id, publish=publish)
+        self.pending[name] = handle
+        self._staged.append(handle)
+        return handle
