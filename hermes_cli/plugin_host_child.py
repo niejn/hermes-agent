@@ -575,43 +575,59 @@ class HostRuntime:
         captured: list[Any] = []
         ctx = _CapturingContext(self, plugin_key, params, capture, base, captured,
                                 forward=bool(params.get("forward")))
-        if capture == "register_context_engine" and (engine := declared_engine(module, ctx)) is not None:
-            return self._describe_object((plugin_key, params.get("load")), engine)
-        if capture == "register_computer_use_provider" and (driver := declared_computer_use(module, ctx)) is not None:
-            return self._describe_object((plugin_key, params.get("load")), driver)
-        if capture == "register_memory_provider" and (collect := memory_registration(module)) is not None:
-            collect(ctx)
+
+        def describe():
+            if capture == "register_context_engine" and (engine := declared_engine(module, ctx)) is not None:
+                return self._describe_object((plugin_key, params.get("load")), engine)
+            if capture == "register_computer_use_provider" and (driver := declared_computer_use(module, ctx)) is not None:
+                return self._describe_object((plugin_key, params.get("load")), driver)
+            if capture == "register_memory_provider" and (collect := memory_registration(module)) is not None:
+                collect(ctx)
+                return self._describe_object((plugin_key, params.get("load")), captured[0])
+            register = registration(module)
+            if callable(register):
+                try:
+                    self._run(register(ctx))
+                except Exception as exc:
+                    if replacing:
+                        raise
+                    if not captured:
+                        logger.debug("register() failed for %s: %s", params.get("name"), exc)
+            if not captured:
+                for attr in dir(module):
+                    value = getattr(module, attr, None)
+                    if isinstance(value, type) and issubclass(value, base) and value is not base:
+                        try:
+                            captured.append(value())
+                            break
+                        except Exception:
+                            logger.debug("Skipping incompatible plugin class %s", attr, exc_info=True)
+                            continue
+            if not captured:
+                return None
             return self._describe_object((plugin_key, params.get("load")), captured[0])
-        register = registration(module)
-        if callable(register):
-            try:
-                if replacing:
-                    ctx._staged_unload = []
-                self._run(register(ctx))
-            except Exception as exc:
-                if replacing:
-                    for callback in reversed(ctx._staged_unload or []):
-                        self._run(callback())
-                    raise
-                if not captured:
-                    logger.debug("register() failed for %s: %s", params.get("name"), exc)
-            if replacing:
-                pending, ctx._staged_unload = ctx._staged_unload, None
-                for callback in pending or []:
-                    ctx.on_unload(callback)
-        if not captured:
-            for attr in dir(module):
-                value = getattr(module, attr, None)
-                if isinstance(value, type) and issubclass(value, base) and value is not base:
+
+        if not replacing:
+            return describe()
+
+        # Registration alone is not a usable replacement. Keep cleanup local through
+        # class fallback and proxy description, including the no-provider result.
+        ctx._staged_unload = []
+        result = None
+        try:
+            result = describe()
+        finally:
+            pending, ctx._staged_unload = ctx._staged_unload, None
+            if result is None:
+                for callback in reversed(pending):
                     try:
-                        captured.append(value())
-                        break
+                        self._run(callback())
                     except Exception:
-                        logger.debug("Skipping incompatible plugin class %s", attr, exc_info=True)
-                        continue
-        if not captured:
-            return None
-        return self._describe_object((plugin_key, params.get("load")), captured[0])
+                        logger.warning("Failed to clean up candidate %s", plugin_key, exc_info=True)
+        if result is not None:
+            for callback in pending:
+                ctx.on_unload(callback)
+        return result
 
     def op_profile_call(self, params: dict[str, Any]) -> Any:
         """Run one overridden method (or callable field) of a model-provider profile, loading the

@@ -59,16 +59,30 @@ class Engine(ContextEngine):
     def __init__(self):
         if WORD == 'bad':
             raise ValueError('broken revision')
+    def __dir__(self):
+        if WORD == 'dir':
+            raise ValueError('cannot describe engine')
+        return super().__dir__()
     @property
     def name(self): return f"{WORD}:{IDENTITY}"
     def update_from_response(self, usage): pass
     def should_compress(self, prompt_tokens=None): return False
     def compress(self, messages, *args, **kwargs): return messages
 
+if WORD == 'nil':
+    del Engine  # No fallback class for the host to instantiate.
+
 def register(ctx):
+    if WORD in ('nil', 'dir', 'err'):
+        def mark(step):
+            with Path(__file__).with_name('discarded').open('a') as f:
+                f.write(WORD + step)
+        ctx.on_unload(lambda: mark('1'))
+        ctx.on_unload(lambda: mark('2'))
+    if WORD == 'nil':
+        return
     ctx.register_context_engine(Engine())
     if WORD == 'err':
-        ctx.on_unload(lambda: Path(__file__).with_name('discarded').touch())
         raise RuntimeError('failed after registration')
 """})
     box = home / "plugins" / "engine"
@@ -93,14 +107,20 @@ def register(ctx):
         assert current.startswith("two:") and first.name == original
         publish("bad")
         assert load().name == current
-        publish("err")
-        assert load().name == current and (box / "discarded").exists()
+        discarded = box / "discarded"
+        expected = ""
+        for word in ("err", "nil", "dir"):
+            publish(word)
+            assert load().name == current
+            expected += f"{word}2{word}1"
+            assert discarded.read_text() == expected
         publish("new")
         newest = load()
         identity = newest.name
         assert identity.startswith("new:")
         assert first.name == original
         host._unload("register_context_engine:engine")
+        assert discarded.read_text() == expected
         reactivated = load()
         assert reactivated.name.startswith("new:") and reactivated.name != identity
     finally:
