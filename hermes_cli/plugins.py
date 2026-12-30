@@ -384,6 +384,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # before the first.
         self._reload_requests: dict = {}
         self._publication_index: dict | None = None
+        self._staged_sources: dict[str, dict[str, bytes]] = {}
         self.tree_signature: Optional[tuple] = None
         # True once a discovery re-applied plugin secret sources for this home: the per-home snapshot and
         # the installed scope may then hold plugin-supplied names, and a later discovery that finds NO
@@ -724,8 +725,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             return self.tree_signature != plugin_tree_signature()
 
     def discover_and_load(self, force: bool = False) -> None:
-        """Scan all plugin sources and load each plugin found; ``force`` unloads first so config
-        changes / new bundled backends become visible in long-lived sessions."""
+        """Scan all plugin sources. A forced sweep replaces live registrations only after
+        the candidate manifest scan has observed a stable publication index."""
         from agent.safe_worker_policy import safe_worker_enabled
 
         if safe_worker_enabled() or plugin_discovery_suppressed():
@@ -747,13 +748,17 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # record; the module may be reused (unchanged SDK package) or absent (plugin host).
             loaded_before = {k: p for k, p in self._plugins.items() if not p.error and not p.deferred}
             # Read before the scan: a tree that moves while the sweep runs differs at the next compare.
-            from pm.environments import published_plugin_records
-
-            self._publication_index = published_plugin_records(self.owner_home)
-            self.tree_signature = plugin_tree_signature()
+            signature = plugin_tree_signature()
+            safe_mode = env_var_enabled("HERMES_SAFE_MODE")
+            # A concurrent publication must leave the previous sweep callable and eligible
+            # for another rescan. Safe mode still tears down without scanning plugins.
+            staged: dict[str, dict[str, bytes]] = {}
+            candidate = self._scan_publication(staged) if force and not safe_mode else None
             if force:
                 self.unload()  # the ledger owns teardown of process-global registries
-            if env_var_enabled("HERMES_SAFE_MODE"):
+            self.tree_signature = signature
+            self._publication_index, self._installed_manifests = candidate or (None, None)
+            if safe_mode:
                 logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
                 self._discovered = self._sweep_finished = True
                 return
@@ -762,7 +767,11 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # — callers swallow the exception and would be stranded on the early return above.
             self._discovered = True
             try:
-                self._discover_and_load_inner()
+                self._staged_sources = staged
+                try:
+                    self._discover_and_load_inner()
+                finally:
+                    self._staged_sources = {}
                 # Now that plugins have had their chance to re-register, dispose the ones whose plugin did
                 # not come back (disabled, removed, or omitted from this discovery pass) so e.g. a disabled
                 # auth plugin's provider does not stay live process-wide until restart. See #91701.
@@ -886,13 +895,27 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # bundled key from another directory (resolve_manifest_winners).
         return resolve_manifest_winners(manifests)
 
-    def _discover_and_load_inner(self) -> None:
-        """The actual discovery sweep — see :meth:`discover_and_load`."""
-        winners = self._installed_manifests = self._winning_manifests()
+    def _scan_publication(self, staged: dict[str, dict[str, bytes]] | None = None) -> tuple[dict, dict[str, PluginManifest]]:
+        """Stage the winning manifests without changing the live manager."""
         from pm.environments import published_plugin_records
 
-        if self._publication_index != published_plugin_records(self.owner_home):
+        index = published_plugin_records(self.owner_home)
+        winners = self._winning_manifests()
+        if index != published_plugin_records(self.owner_home):
             raise BlockingIOError("Plugin publication changed during discovery")
+        if staged is not None and index:
+            # Unload callbacks can span a second publication. Pin eligible Python packages
+            # before teardown so both their entry points and lazy imports match this scan.
+            self._stage_managed_sources(staged, winners, index, _get_disabled_plugins(), _get_enabled_plugins())
+            if index != published_plugin_records(self.owner_home):
+                raise BlockingIOError("Plugin publication changed while staging sources")
+        return index, winners
+
+    def _discover_and_load_inner(self) -> None:
+        """Activate a forced sweep's staged manifests, or scan on first discovery."""
+        if self._installed_manifests is None:
+            self._publication_index, self._installed_manifests = self._scan_publication()
+        winners = self._installed_manifests
         disabled = _get_disabled_plugins()
         enabled = _get_enabled_plugins()  # None = opt-in default (nothing enabled)
         stale_relay_keys = legacy_relay_plugin_keys(enabled)

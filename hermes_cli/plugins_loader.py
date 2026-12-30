@@ -27,8 +27,9 @@ from home_retirement import per_home
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from registration_lifecycle import replacement_coordinator
 from hermes_cli.plugin_sdk import LegacyNotices, legacy_entry, registration
-from hermes_cli.plugins_discovery import ENTRY_POINTS_GROUP, _select_entry_point_group
+from hermes_cli.plugins_discovery import ENTRY_POINTS_GROUP, _select_entry_point_group, gate_manifest
 from hermes_cli.plugins_manifest import PluginManifest, manifest_key, portable_mcp_server_name, validate_config_schema
+from hermes_cli.plugins_revision import publication_id, published_sources
 from hermes_cli.plugins_state import _plugin_settings_entry
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -615,6 +616,7 @@ def adopt_published_for(plugin_dir: Path) -> None:
 
 class PluginLoaderMixin:
     _publication_index: dict | None
+    _staged_sources: dict[str, dict[str, bytes]]
     legacy_notices: LegacyNotices
     _plugins_reloaded_listeners: list[Callable]
 
@@ -718,7 +720,7 @@ class PluginLoaderMixin:
         retries the import. A failed load disposes its lease (the registry forgets the platform), so without
         this a load that raised or overran its deadline at startup stays down until a forced re-discovery
         (#126356). True when a loader was re-armed."""
-        from hermes_cli.plugins_discovery import _get_disabled_plugins, _get_enabled_plugins, gate_manifest
+        from hermes_cli.plugins_discovery import _get_disabled_plugins, _get_enabled_plugins
         with self._discovery_lock, _plugin_home_scope(self.owner_home):
             failed = next((p.manifest for p in self._plugins.values()
                            if p.error and not p.enabled and p.manifest.kind == "platform"
@@ -1188,21 +1190,39 @@ class PluginLoaderMixin:
                 return module_name
         return self._directory_module_name(manifest)
 
-    def _initial_package(self, manifest: PluginManifest, name: str, loaded: LoadedPlugin) -> types.ModuleType:
-        """Only managed user packages have an installation receipt. Read the index once per sweep."""
-        if manifest.source == "user" and manifest.kind == "standalone" and manifest.path:
-            from hermes_cli.plugins_revision import publication_id, published_sources
+    @staticmethod
+    def _managed_package(manifest: PluginManifest, record: Any) -> tuple[Path, dict, tuple[int, str]] | None:
+        if (manifest.source == "user" and manifest.kind == "standalone" and manifest.path
+                and isinstance(record, dict) and record.get("source_archive") is not False
+                and Path(manifest.path) == Path(get_hermes_home()) / "plugins" / manifest.name
+                and (version := publication_id(record)) is not None):
+            return Path(manifest.path), record, version
+        return None
 
-            directory = Path(manifest.path)
-            record = (self._publication_index or {}).get(manifest_key(manifest))
-            version = publication_id(record)
-            if (version is not None and isinstance(record, dict) and record.get("source_archive") is not False
-                    and directory == Path(get_hermes_home()) / "plugins" / manifest.name):
-                sources = published_sources(directory, record, version)
-                _evict_modules(name)
-                loaded.publication = version
-                return _import_frozen(directory, name, sources)
-        return self._load_directory_module(manifest, module_name=name)
+    def _stage_managed_sources(self, staged: dict[str, dict[str, bytes]], winners: dict[str, PluginManifest],
+                               index: dict, disabled: set[str], enabled: set[str] | None) -> None:
+        keys = frozenset(winners)
+        for key, manifest in winners.items():
+            package = self._managed_package(manifest, index.get(key))
+            if (package is None or manifest.portable or self._is_manifest_only_language_pack(manifest)
+                    or gate_manifest(manifest, disabled, enabled, keys).action != "load"
+                    or hermes_fit_error(manifest) or self._runs_in_plugin_host(manifest)):
+                continue
+            staged[key] = published_sources(*package)
+
+    def _initial_package(self, manifest: PluginManifest, name: str, loaded: LoadedPlugin) -> types.ModuleType:
+        """Only managed user packages have an installation receipt."""
+        key = manifest_key(manifest)
+        package = self._managed_package(manifest, (self._publication_index or {}).get(key))
+        if package is None:
+            return self._load_directory_module(manifest, module_name=name)
+        directory, record, version = package
+        sources = self._staged_sources.get(key)
+        if sources is None:
+            sources = published_sources(directory, record, version)
+        _evict_modules(name)
+        loaded.publication = version
+        return _import_frozen(directory, name, sources)
 
     def _load_directory_module(
         self, manifest: PluginManifest, *, module_name: Optional[str] = None,

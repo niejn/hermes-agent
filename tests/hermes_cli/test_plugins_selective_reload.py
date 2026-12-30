@@ -120,6 +120,41 @@ def test_audit_recovers_an_update_before_its_first_tick_and_only_reloads_changed
     assert observed == [["reload_alpha"], ["reload_beta"]]
 
 
+def _live_tool(name):
+    entry = registry.get_entry(name)
+    assert entry is not None
+    return entry
+
+
+def test_publication_during_forced_scan_keeps_live_plugins(active, monkeypatch):
+    manager, root = active
+    alpha = _live_tool("reload_alpha_one")
+    beta = _live_tool("reload_beta_one")
+    manifests = manager._installed_manifests
+    index = manager._publication_index
+    signature = manager.tree_signature
+    _publish(root, "reload_alpha", 2)
+
+    def publish_during_scan():
+        # Directory manifests have been read, but the scan is still collecting entry points.
+        _publish(root, "reload_alpha", 3)
+        return []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "_scan_entry_points", publish_during_scan)
+        with pytest.raises(BlockingIOError):
+            manager.discover_and_load(force=True)
+    assert _live_tool("reload_beta_one") is beta
+    assert _live_tool("reload_alpha_one") is alpha
+    assert beta.handler({}) == alpha.handler({}) == 1
+    assert manager._discovered and manager._sweep_finished
+    assert manager._installed_manifests is manifests
+    assert manager._publication_index == index
+    assert manager.tree_signature == signature
+    manager.discover_and_load(force=True)
+    assert _live_tool("reload_alpha_one").handler({}) == 3
+
+
 def test_failed_publication_is_not_a_request_for_full_discovery(active):
     manager, root = active
     previous = registry.get_entry("reload_alpha_one")
