@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Literal, 
 from home_retirement import per_home
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from registration_lifecycle import replacement_coordinator
+from hermes_cli.config_env_routing import note_loaded_plugin_env
 from hermes_cli.plugin_sdk import LegacyNotices, legacy_entry, registration
 from hermes_cli.plugins_discovery import ENTRY_POINTS_GROUP, _select_entry_point_group
 from hermes_cli.plugins_manifest import PluginManifest, manifest_key, portable_mcp_server_name, validate_config_schema
@@ -783,6 +784,8 @@ class PluginLoaderMixin:
             if (manifest.kind != "platform" or self._platform_name_from_manifest(manifest) != platform_name
                     or verdict.action not in ("defer", "load") or hermes_fit_error(manifest)):
                 return False
+            # Reconnection bypasses normal discovery, but reload_env still needs the new declarations.
+            note_loaded_plugin_env(manifest)
             logger.info("Re-arming failed platform plugin load: %s", platform_name)
             self._register_deferred_platform(manifest)
             return True
