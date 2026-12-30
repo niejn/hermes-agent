@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _EXTRACT_TIMEOUT_SECS = 60.0
-_CACHE_VERSION = 2
+_CACHE_VERSION = 3
 
 
 def load_hosted_profiles(plugin_dir: Path, module_name: str, *, archive: HostedRevision | None = None) -> tuple[list[Any], dict[str, str]]:
@@ -44,6 +44,8 @@ def load_hosted_profiles(plugin_dir: Path, module_name: str, *, archive: HostedR
     # runs would otherwise pair one installation's profiles with another directory's copy of the path.
     address = _host_address(Path(plugin_dir))
     manifest = _loaded_manifest(Path(address))  # read once, for the life of the proxies
+    if archive is not None:
+        archive.check_manifest(Path(address))
     payload = _cached_extraction(Path(address), module_name, archive)
     if payload.get("error"):
         raise PluginHostUnavailable(str(payload["error"]))
@@ -111,7 +113,7 @@ class HostedRevision:
                 if name.endswith(".py") or name in _MANIFESTS:
                     body = self._sources[relative] = path.read_bytes()
                 else:
-                    # Defer large data files until the first RPC, retaining their identity.
+                    # Defer large files until cold extraction or the first RPC on a cache hit.
                     self._resources[relative] = info
                     body = self._identity(info)
                 digest.update(os.fsencode(relative) + b"\0" + hashlib.sha256(body).digest())
@@ -140,6 +142,33 @@ class HostedRevision:
             shutil.copy2(source, target)
             if self._identity(source.lstat()) != self._identity(expected):
                 raise OSError(f"Provider resource changed during first call: {relative}")
+
+    def check_manifest(self, installed: Path) -> None:
+        from utils.files import read_regular_bytes
+
+        # Keep the installed path for companion ownership, but never pair a replaced
+        # manifest with a cached proxy for the old code.
+        for name in ("plugin.yaml", "plugin.yml"):
+            try:
+                content = read_regular_bytes(installed / name)
+            except FileNotFoundError:
+                content = None
+            if content != self._sources.get(Path(name)):
+                raise OSError("Provider manifest changed during discovery")
+
+    def extract(self, directory: Path, module_name: str) -> dict[str, Any]:
+        # Only cold caches execute plugin code. Disk can change and roll back while
+        # the child runs, so comparing fingerprints around extraction is insufficient.
+        source = Path(self.for_call(str(directory), module_name))
+        if self._address is not None:
+            return _extract(source, module_name)
+        # Read-only runtime. Never cache a payload obtained from the mutable fallback.
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as scratch:
+            target = Path(scratch) / directory.name
+            self._restore(target)
+            return _extract(target, module_name)
 
     def for_call(self, directory: str, module_name: str) -> str:
         """Freeze once per proxy generation. Concurrent first calls use the same atomic rename."""
@@ -179,7 +208,7 @@ def _cached_extraction(plugin_dir: Path, module_name: str, archive: HostedRevisi
             return cached["payload"]
     except (OSError, ValueError, KeyError):
         pass
-    payload = _extract(plugin_dir, module_name)
+    payload = archive.extract(plugin_dir, module_name) if archive else _extract(plugin_dir, module_name)
     if not payload.get("error"):
         try:  # a cache: a deleted or renamed profile home skips it instead of coming back
             mkdir_under_hermes_home(cache.parent)

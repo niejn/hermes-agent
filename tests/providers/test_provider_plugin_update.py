@@ -584,3 +584,39 @@ def test_held_hosted_revision_rejects_changed_resources_before_first_call(tmp_pa
     current = HostedRevision(directory)
     restored = Path(current.for_call(str(directory), current.digest))
     assert (restored / "data.json").read_bytes() == b"[2]"
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_hosted_extraction_during_replacement_cannot_cache_another_release(plugin, monkeypatch, read_only):
+    from hermes_cli import plugin_host_profiles as profiles
+
+    _write(plugin, 1)
+    init = plugin / "__init__.py"
+    original = (
+        "from providers import register_provider\n"
+        "from providers.base import ProviderProfile\n"
+        "register_provider(ProviderProfile(name='demo-provider', base_url='https://demo.example/one'))\n"
+    )
+    init.write_text(original)
+    revision = profiles.HostedRevision(plugin)
+    name = "_hermes_user_provider_demo_" + revision.digest
+    extract = profiles._extract
+
+    def replace_then_rollback(directory, module_name):
+        init.write_text(original.replace("/one", "/two"))
+        try:
+            return extract(directory, module_name)
+        finally:
+            init.write_text(original)
+
+    if read_only:
+        def unavailable(*args):
+            raise PermissionError("no writable runtime")
+
+        monkeypatch.setattr("providers.plugin_reload._snapshot", unavailable)
+    with monkeypatch.context() as patch:
+        patch.setattr(profiles, "_extract", replace_then_rollback)
+        first, _ = profiles.load_hosted_profiles(plugin, name, archive=revision)
+    monkeypatch.setattr(profiles, "_extract", lambda *_: pytest.fail("cache miss on rollback"))
+    cached, _ = profiles.load_hosted_profiles(plugin, name, archive=profiles.HostedRevision(plugin))
+    assert cached[0].base_url == first[0].base_url == "https://demo.example/one"
