@@ -550,6 +550,30 @@ class TestDeferredPlatformToolPreregistration:
         assert probe.adapter_imports == 0
         assert resolve_toolset("probeplat") == []
 
+    def test_rearm_records_new_env_names_only_for_the_admitted_home(self, bundled_adapter, monkeypatch):
+        from hermes_cli.config_env_routing import loaded_plugin_env
+        from hermes_cli.plugins import PluginManager
+
+        home, package = bundled_adapter
+        config = home / "config.yaml"
+        config.write_text("plugins:\n  disabled: [platforms/probeplat]\n", encoding="utf-8")
+        mgr = PluginManager()
+        mgr.discover_and_load()
+        manifest = package / "plugin.yaml"
+        data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+        names = {"PROBEPLAT_NEW_REQUIRED", "PROBEPLAT_NEW_OPTIONAL"}
+        data.update(requires_env=["PROBEPLAT_NEW_REQUIRED"], optional_env=[{"name": "PROBEPLAT_NEW_OPTIONAL"}])
+        manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
+        assert not mgr.rearm_failed_platform("probeplat")
+        assert loaded_plugin_env().isdisjoint(names)
+
+        config.write_text("plugins:\n  enabled: [platforms/probeplat]\n", encoding="utf-8")
+        with monkeypatch.context() as other:
+            other.setenv("HERMES_HOME", str(home.parent / "other"))
+            assert mgr.rearm_failed_platform("probeplat")
+            assert loaded_plugin_env().isdisjoint(names)
+        assert names <= loaded_plugin_env()
+
     def test_rearm_after_capacity_retry_rechecks_reenabled_package(self, capacity_deferred_adapter, probe):
         from gateway.platform_registry import platform_registry
         from tools.toolsets import resolve_toolset
