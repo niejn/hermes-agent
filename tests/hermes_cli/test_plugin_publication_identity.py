@@ -7,9 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli import plugins
-from hermes_cli.plugins_revision import published_sources
-from hermes_cli.plugins_revision import activate_published, reconcile_publications
+from hermes_cli import plugins, plugins_loader
+from hermes_cli.plugins_revision import activate_published, published_sources, reconcile_publications
 from pm.store import tree_digest
 from tools.registry import registry
 
@@ -82,6 +81,60 @@ def test_force_reload_pins_managed_sources_before_unload_callbacks(active):
     current = registry.get_entry("reload_alpha_one")
     assert current is not None and current.handler({}) == 3
     assert pinned.handler({}) == 2
+
+
+@pytest.mark.parametrize("fault", ["drift", "native", "repaired_during_unload"])
+def test_force_reload_isolates_unreadable_package_from_healthy_update(active, tmp_path, fault):
+    manager, root = active
+    marker = tmp_path / "executed"
+    alpha = root / "reload_alpha"
+    if fault == "native":
+        (alpha / "extension.pyd").write_bytes(b"unsupported native extension")
+    _publish(root, "reload_alpha", 2, f"    from pathlib import Path\n    Path({str(marker)!r}).touch()\n")
+    if fault != "native":
+        helper = alpha / "helper.py"
+        original = helper.read_bytes()
+        helper.write_text("VERSION = 999\n")
+        if fault == "repaired_during_unload":
+            # Only the next scan may reconsider a package rejected during staging.
+            def repair():
+                helper.write_bytes(original)
+
+            ctx = plugins.PluginContext(manager._plugins["reload_beta"].manifest, manager)
+            ctx.on_unload(repair)
+    _publish(root, "reload_beta", 2)
+    manager.discover_and_load(force=True)
+    beta = registry.get_entry("reload_beta_one")
+    assert beta is not None and beta.handler({}) == 2
+    assert registry.get_entry("reload_alpha_one") is None
+    assert not marker.exists()
+    assert [p.manifest.name for p in manager.failed_loads()] == ["reload_alpha"]
+    if fault == "repaired_during_unload":
+        manager.discover_and_load(force=True)
+        repaired = registry.get_entry("reload_alpha_one")
+        assert repaired is not None and repaired.handler({}) == 2
+        assert marker.exists()
+
+
+def test_publication_during_failed_staging_preserves_both_live_plugins(active, monkeypatch):
+    manager, root = active
+    alpha = registry.get_entry("reload_alpha_one")
+    beta = registry.get_entry("reload_beta_one")
+    assert alpha is not None and beta is not None
+    (root / "reload_alpha" / "helper.py").write_text("VERSION = 999\n")
+
+    def publish_during_staging(directory, record, version):
+        # A real receipt change during a local read failure invalidates the entire scan.
+        if directory == root / "reload_alpha":
+            _publish(root, "reload_beta", 2)
+        return published_sources(directory, record, version)
+
+    monkeypatch.setattr(plugins_loader, "published_sources", publish_during_staging)
+    with pytest.raises(BlockingIOError):
+        manager.discover_and_load(force=True)
+    assert registry.get_entry("reload_alpha_one") is alpha
+    assert registry.get_entry("reload_beta_one") is beta
+    assert alpha.handler({}) == beta.handler({}) == 1
 
 
 def test_manifest_only_update(active):

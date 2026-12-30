@@ -387,7 +387,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # before the first.
         self._reload_requests: dict = {}
         self._publication_index: dict | None = None
-        self._staged_sources: dict[str, dict[str, bytes]] = {}
+        self._staged_sources: dict[str, dict[str, bytes] | str] = {}
         self.tree_signature: Optional[tuple] = None
         # True once a discovery re-applied plugin secret sources for this home: the per-home snapshot and
         # the installed scope may then hold plugin-supplied names, and a later discovery that finds NO
@@ -777,7 +777,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             safe_mode = env_var_enabled("HERMES_SAFE_MODE")
             # A concurrent publication must leave the previous sweep callable and eligible
             # for another rescan. Safe mode still tears down without scanning plugins.
-            staged: dict[str, dict[str, bytes]] = {}
+            staged: dict[str, dict[str, bytes] | str] = {}
             candidate = self._scan_publication(staged) if force and not safe_mode else None
             if force:
                 self.unload()  # the ledger owns teardown of process-global registries
@@ -920,7 +920,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # bundled key from another directory (resolve_manifest_winners).
         return resolve_manifest_winners(manifests)
 
-    def _scan_publication(self, staged: dict[str, dict[str, bytes]] | None = None) -> tuple[dict, dict[str, PluginManifest]]:
+    def _scan_publication(self, staged: dict[str, dict[str, bytes] | str] | None = None) -> tuple[dict, dict[str, PluginManifest]]:
         """Stage the winning manifests without changing the live manager."""
         from pm.environments import published_plugin_records
 
