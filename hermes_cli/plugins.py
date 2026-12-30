@@ -53,6 +53,7 @@ from hermes_cli.plugins_loader import (
     DiscoveryLock, PluginHomeMoved, PluginLoaderMixin, _BARE_MODULE_SCOPE, _MODULE_NAMESPACE_LOCK, _NS_PARENT, _evict_modules,
     _plugin_home_scope, _serialized_replacement, evict_home_modules, in_plugin_load_worker,
 )
+from hermes_cli.plugins_revision import ReloadFailure, ReloadResult, scan_publication
 from hermes_cli.plugins_dispatch import (
     HERMES_EVENT_NAMESPACE, PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START,
     SYSTEM_PROMPT_SECTION_POSITIONS, _EVENT_EMIT_DEPTH_CAP, _EVENT_PENDING_CAP,
@@ -69,7 +70,7 @@ from hermes_cli.plugins_state import (
     _plugin_relative_segments, _plugin_settings_entry, save_plugin_setting,
 )
 # PluginContext lives in plugins_context.py; this facade stays its public import path.
-from hermes_cli.plugins_context import PluginContext, _UNSET, _ignore_after_abandoned_load
+from hermes_cli.plugins_context import PluginContext, _ToolReloadContext, _UNSET, _ignore_after_abandoned_load
 
 
 def get_bundled_plugins_dir() -> Path:
@@ -236,6 +237,24 @@ SHELL_UNSUPPORTED_HOOKS: set[str] = {"transform_api_error_classification", "pre_
 _env_enabled = env_var_enabled  # imported by plugins/memory
 
 
+def _retire_tool_module(module: types.ModuleType, entries: dict) -> None:
+    """Release frozen sources only after the last outstanding registry handler is gone."""
+    import weakref
+
+    name, retired = module.__name__, weakref.ref(module)
+    remaining = len(entries)
+
+    def release():
+        nonlocal remaining
+        with _MODULE_NAMESPACE_LOCK:
+            remaining -= 1
+            if remaining == 0 and retired() is not None and sys.modules.get(name) is retired():
+                _evict_modules(name)
+
+    for entry in entries.values():
+        weakref.finalize(entry.handler, release).atexit = False
+
+
 @dataclass
 class LoadedPlugin:
     """Runtime state for a single loaded plugin."""
@@ -257,6 +276,9 @@ class LoadedPlugin:
     dependencies_read_on: Optional[tuple[str, ...]] = None  # the sys.path that verdict was read under
     revision: Optional[str] = None  # plugins_revision.plugin_revision: its code as this load read it
     capacity_deferred: bool = False  # never admitted to import/register; safe to retry
+    publication: tuple[int, str] | None = None
+    reload_failure: ReloadFailure | None = None
+    latest_reload: tuple[int, str] | None = None
 
 
 def _resolve_hook_callback_timeout() -> float:
@@ -312,6 +334,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         self._sweep_wait_abandoned: bool = False
         # The plugin tree the last sweep ran against (``plugin_tree_signature`` under ``owner_home``); None
         # before the first.
+        self._reload_requests: dict = {}
+        self._publication_index: dict | None = None
+        self._staged_sources: dict[str, dict[str, bytes] | str] = {}
         self.tree_signature: Optional[tuple] = None
         # True once a discovery re-applied plugin secret sources for this home: the per-home snapshot and
         # the installed scope may then hold plugin-supplied names, and a later discovery that finds NO
@@ -488,6 +513,184 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         registered = self._tui_message_injector
         return registered is not None and bool(registered[1](**kwargs))
 
+    def can_reload_tools(self, key: str) -> bool:
+        """Memory-only eligibility check. Hosted and mixed registrations need a full activation."""
+        with self._discovery_lock:
+            old = self._plugins.get(key)
+            if not old or not old.enabled or old.error or old.deferred or old.module is None or old.publication is None:
+                return False
+            manifest = old.manifest
+            if (not old.tools_registered or manifest.source != "user" or manifest.kind != "standalone"
+                    or manifest.portable or not manifest.path or Path(key).name != key or manifest.name != key
+                    or manifest.requires_plugins or manifest.python_dependencies or manifest.provides_locales
+                    or manifest.provides_model_providers):
+                return False
+            return all(r.kind in {"tool", "tool_override_policy"} for r in self._ownership_ledger.get(key, ()))
+
+    def reload_changed_plugins(self, keys: set[str], *, automatic: bool = False) -> set[str]:
+        """Replace approved directory tool sets, keeping unrelated registrations and active calls."""
+        from hermes_cli.plugins_revision import publication_versions
+
+        if not keys or not self._sweep_finished or in_plugin_load_worker() or env_var_enabled("HERMES_SAFE_MODE"):
+            return set()
+        from concurrent.futures import Future
+
+        switched = set()
+        notify = set()
+        with _plugin_home_scope(self.owner_home):
+            versions = publication_versions(self.owner_home)
+            manifests = resolve_manifest_winners(self._collect_directory_manifests())
+            for key in sorted(keys & versions.keys() & manifests.keys()):
+                # A manager owns one profile. Share a single attempt for the same receipt,
+                # including failures, without blocking discovery or other plugins during imports.
+                request = (key, versions[key])
+                attempt = Future()
+                with self._discovery_lock:
+                    active = self._plugins.get(key)
+                    if active is None or active.publication == versions[key]:
+                        continue
+                    failure = active.reload_failure
+                    if automatic and failure is not None and failure.blocks(versions[key]):
+                        continue
+                    pending = self._reload_requests.setdefault(request, attempt)
+                    if pending is attempt:
+                        # Generation numbers restart on reinstall. Order by admission, not magnitude.
+                        active.latest_reload = versions[key]
+                if pending is not attempt:
+                    if pending.result():
+                        switched.add(key)
+                    continue
+                result = ReloadResult.REJECTED
+                try:
+                    result = self._replace_tool_plugin(key, manifests, versions[key])
+                    if result is ReloadResult.ACTIVATED:
+                        switched.add(key)
+                        notify.add(key)
+                except (Exception, SystemExit):
+                    logger.warning("Plugin %s could not be replaced, keeping its current activation", key,
+                                   exc_info=_PLUGINS_DEBUG)
+                finally:
+                    with self._discovery_lock:
+                        if key not in switched and self._plugins.get(key) is active and active.latest_reload == versions[key]:
+                            active.reload_failure = ReloadFailure.record(
+                                versions[key], active.reload_failure, transient=result is ReloadResult.UNREADABLE,
+                            )
+                        self._reload_requests.pop(request)
+                    attempt.set_result(key in switched)
+        if notify:
+            self._notify_plugins_reloaded(sorted(notify))
+        return switched
+
+    def _replace_tool_plugin(self, key: str, manifests: dict, version: tuple[int, str]) -> ReloadResult:
+        from dataclasses import replace
+        from uuid import uuid4
+
+        from hermes_cli.plugins_cmd import _scan_plugin_tree
+        from hermes_cli.plugins_loader import hermes_fit_error, load_package, run_with_load_deadline
+        from hermes_cli.plugins_revision import publication_versions, reload_revision
+        from pm.store import tree_digest
+        from tools.registry import registry
+
+        manifest = manifests[key]
+        root = self.owner_home / "plugins" / key
+        with self._discovery_lock:
+            if not self.can_reload_tools(key):
+                return ReloadResult.REJECTED
+            old = self._plugins[key]
+            if old.publication == version or old.module is None:
+                return ReloadResult.REJECTED
+            if replace(old.manifest, version=manifest.version, description=manifest.description) != manifest:
+                return ReloadResult.REJECTED
+            prior = list(self._ownership_ledger[key])
+            entries = {name: registry.snapshot_registration(name, scope=self.scope_key)
+                       for name in old.tools_registered}
+            previous_name = old.module.__name__
+            if any(e is None or registry._plugin_owner_of(e.handler) != previous_name for e in entries.values()):
+                return ReloadResult.REJECTED
+            # A failed register() can leave module globals mutated. Never reuse that module on retry.
+            module_name = f"{self._policy_module_name(manifest)}__attempt_{uuid4().hex}"
+
+        def approved() -> bool:
+            return (not root.is_symlink() and root.resolve(strict=True) == self.owner_home.resolve() / "plugins" / key
+                    and Path(manifest.path).resolve(strict=True) == root.resolve()
+                    and not self._runs_in_plugin_host(manifest) and not hermes_fit_error(manifest)
+                    and gate_manifest(manifest, _get_disabled_plugins(), _get_enabled_plugins(),
+                                      frozenset(manifests)).action == "load"
+                    and tree_digest(root) == version[1] and publication_versions(self.owner_home).get(key) == version)
+
+        # Retry only I/O that failed before executing candidate code. Even an
+        # OSError from import/register may follow an irreversible side effect.
+        try:
+            if not approved():
+                return ReloadResult.REJECTED
+            revision = reload_revision(root)
+            _scan_plugin_tree(root, key, force=False)
+        except OSError:
+            return ReloadResult.UNREADABLE
+        ctx = _ToolReloadContext(manifest, self, entries)
+
+        def prepare():
+            module = load_package(root, module_name, category=True, expected_revision=revision)
+            try:
+                module.register(ctx)
+                return module
+            except BaseException:
+                _evict_modules(module.__name__)
+                raise
+            finally:
+                ctx.closed = True
+                if ctx._load_abandoned:
+                    _evict_modules(module.__name__)
+
+        candidate = run_with_load_deadline(key, ctx, prepare)
+        loaded = LoadedPlugin(manifest=manifest, module=candidate, enabled=True, publication=version)
+        try:
+            if (ctx.refused or ctx.pending.keys() != entries.keys() or not all(r.active for r in ctx.pending.values())
+                    or not approved()):
+                return ReloadResult.REJECTED
+            if self._publish_tool_replacement(key, old, loaded, ctx, prior):
+                return ReloadResult.ACTIVATED
+            return ReloadResult.REJECTED
+        finally:
+            if self._plugins.get(key) is not loaded:
+                _evict_modules(candidate.__name__)
+
+    def _publish_tool_replacement(self, key: str, old: LoadedPlugin, loaded: LoadedPlugin,
+                                  ctx: _ToolReloadContext, prior: list[PluginRegistration]) -> bool:
+        from tools.registry import registry
+
+        # Use the registrars' lock order. No import, register() or plugin teardown runs inside this
+        # section: the old ledger consists solely of policy and scoped tool leases.
+        with self._discovery_lock:
+            if (old.module is None or loaded.module is None or self._plugins.get(key) is not old
+                    or any(not r.active for r in prior)
+                    or len(self._ownership_ledger[key]) != len(prior)):
+                return False
+            start = len(self._registration_order)
+            # Consult profile permissions before taking the tools lock. The candidate has its own
+            # module namespace, so its policy cannot change how the previous handlers are treated.
+            self._track_tool_override_policy(loaded.manifest, loaded.module.__name__)
+            with replacement_coordinator.transaction(), registry._lock:
+                try:
+                    if any(registry.snapshot_registration(n, scope=self.scope_key) is not e
+                           for n, e in ctx.entries.items()):
+                        raise RuntimeError("The active tool changed while staging its replacement")
+                    self._publish_staged_registrations(ctx)
+                    self._attribute_registrations(loaded, key, start)
+                except BaseException:
+                    self._dispose_registrations([r for r in self._registration_order[start:] if r.plugin_key == key])
+                    raise
+                self._plugins[key] = loaded
+                self._dispose_registrations(prior)
+                # Plugins may keep the returned handles in module globals. A disposed handle
+                # no longer needs its bound lease, which would pin the old registry handler.
+                for registration in prior:
+                    registration.release = lambda: None
+                _retire_tool_module(old.module, ctx.entries)
+                ctx.entries.clear()
+                ctx.pending.clear()
+        return True
+
     def tree_changed(self) -> bool:
         """Whether the plugin tree differs from the one the last sweep ran against. Read under this
         manager's own home, as the sweep reads it: the signature carries manifest paths, so a read under
@@ -496,8 +699,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             return self.tree_signature != plugin_tree_signature()
 
     def discover_and_load(self, force: bool = False) -> None:
-        """Scan all plugin sources and load each plugin found; ``force`` unloads first so config
-        changes / new bundled backends become visible in long-lived sessions."""
+        """Scan all plugin sources. A forced sweep replaces live registrations only after
+        the candidate manifest scan has observed a stable publication index."""
         from agent.safe_worker_policy import safe_worker_enabled
 
         if safe_worker_enabled() or plugin_discovery_suppressed():
@@ -531,11 +734,15 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         activated: set[str] = set()
         self._sweep_finished = False  # guard inline re-entry, including deadline-disabled imports
         try:
-            winners = self._installed_manifests = self._winning_manifests()
+            self._publication_index, self._installed_manifests = scan_publication(self)
+            winners = self._installed_manifests
             disabled, enabled = _get_disabled_plugins(), _get_enabled_plugins()
             keys = frozenset(winners)
             to_load: dict[str, PluginManifest] = {}
+            # A nested force sweep replaces the entire pending set, including its publication index.
             for key in pending_keys:
+                if self._installed_manifests is not winners:
+                    break
                 manifest = winners.get(key)
                 if manifest is None:
                     self._plugins.pop(key, None)
@@ -552,6 +759,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             if to_load:
                 satisfied = {k: p.manifest for k, p in self._plugins.items() if p.enabled}
                 for key in resolve_plugin_load_order(to_load, satisfied=satisfied):
+                    if self._installed_manifests is not winners:
+                        break
                     manifest = to_load[key]
                     self._warn_python_dependencies(manifest)
                     self._validate_plugin_config_schema(manifest)
@@ -565,45 +774,42 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         return frozenset(activated)
 
     def _discovery_sweep(self, force: bool) -> tuple[frozenset[str], list[str]]:
-        # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
-        # (boot: everything; a mid-run install/enable: just the newcomer), keyed on the pre-sweep set.
-        # ``on_plugins_reloaded`` reports previously-loaded plugins that were activated again or unloaded
-        # so live adapters re-wire even when no newcomer appeared (#166360). Each activation has its own
-        # record; the module may be reused (unchanged SDK package) or absent (plugin host).
+        # Compare activations: SDK modules can be reused and hosted plugins have none.
         loaded_before = {k: p for k, p in self._plugins.items() if not p.error and not p.deferred}
         # Read before the scan: a tree that moves while the sweep runs differs at the next compare.
-        self.tree_signature = plugin_tree_signature()
+        signature = plugin_tree_signature()
+        safe_mode = env_var_enabled("HERMES_SAFE_MODE")
+        # Check publication stability before giving up any live registrations.
+        staged: dict[str, dict[str, bytes] | str] = {}
+        candidate = scan_publication(self, staged) if force and not safe_mode else None
         if force:
             self.unload()  # the ledger owns teardown of process-global registries
-        if env_var_enabled("HERMES_SAFE_MODE"):
+        self.tree_signature = signature
+        self._publication_index, self._installed_manifests = candidate or (None, None)
+        if safe_mode:
             logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
             self._discovered = self._sweep_finished = True
             return frozenset(), []
-        # Flag set up front as a re-entrancy guard (register() can trigger discovery again) but
-        # reset on failure so a failed scan is NOT cached as "discovered with an empty registry"
-        # — callers swallow the exception and would be stranded on the early return above.
+        # Guard register() re-entry, but never cache a failed scan as an empty registry.
         self._discovered = True
         self._sweep_finished = False
         try:
-            self._discover_and_load_inner()
+            self._staged_sources = staged
+            try:
+                self._discover_and_load_inner()
+            finally:
+                self._staged_sources = {}
             # Now that plugins have had their chance to re-register, dispose the ones whose plugin did
             # not come back (disabled, removed, or omitted from this discovery pass) so e.g. a disabled
             # auth plugin's provider does not stay live process-wide until restart. See #91701.
             self._evict_stale_persistent_registrations()
             self._drop_stopped_hosted_objects()
-            # load_hermes_dotenv() ran at import, before plugin secret sources existed: re-pull.
-            # Plugin secret sources register during discover; the initial load_hermes_dotenv() already
-            # ran at import time. Re-pull so the first process sees plugin backends (tracking #64177).
+            # The initial dotenv load ran before plugins registered their secret sources.
             self._refresh_secret_sources_after_discovery()
             if force:
-                # config.yaml shell hooks / outbound webhooks live in ``_hooks`` but are
-                # config-owned; unload() wiped them and cannot restore them.
-                # Re-register so force-reload is symmetric (#60036; tracking #64178 — salvaged from PR
-                # #64188; outbound webhooks added per #92682 review).
+                # Rebuild config-owned hooks cleared by unload (#60036, #92682).
                 self._re_register_config_hooks_after_force()
-                # Model providers load through providers/ discovery, which this sweep skips: re-scan
-                # this home's provider plugins too, so an updated one reloads now (#153300). A
-                # process that never imported providers has nothing stale to reload.
+                # Provider discovery is separate and only needed for live providers (#153300).
                 if (providers := sys.modules.get("providers")) is not None:
                     providers.refresh_bound_home()
         except BaseException:
@@ -706,8 +912,10 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         return resolve_manifest_winners(manifests)
 
     def _discover_and_load_inner(self) -> None:
-        """The actual discovery sweep — see :meth:`discover_and_load`."""
-        winners = self._installed_manifests = self._winning_manifests()
+        """Activate a forced sweep's staged manifests, or scan on first discovery."""
+        if self._installed_manifests is None:
+            self._publication_index, self._installed_manifests = scan_publication(self)
+        winners = self._installed_manifests
         disabled = _get_disabled_plugins()
         enabled = _get_enabled_plugins()  # None = opt-in default (nothing enabled)
         stale_relay_keys = legacy_relay_plugin_keys(enabled)
@@ -717,8 +925,19 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                            "for an explicit user-file override",
                            ", ".join(stale_relay_keys), RELAY_PLUGINS_CONFIG_ENV)
         # Gate the winners, then load survivors in requires_plugins order (see resolve_plugin_load_order).
-        to_load = {k: m for k, m in winners.items() if self._gate_manifest(m, disabled, enabled, frozenset(winners))}
+        index = self._publication_index or {}
+
+        def superseded(key: str) -> bool:
+            # Never pair an outer manifest with a nested sweep's publication.
+            # Unmanaged loads keep their existing reentrant lifecycle.
+            return self._installed_manifests is not winners and (key in index or key in (self._publication_index or {}))
+
+        keys = frozenset(winners)
+        to_load = {key: m for key, m in winners.items()
+                   if not superseded(key) and self._gate_manifest(m, disabled, enabled, keys)}
         for lookup_key in resolve_plugin_load_order(to_load):
+            if superseded(lookup_key):
+                continue
             manifest = to_load[lookup_key]
             self._warn_python_dependencies(manifest)
             self._validate_plugin_config_schema(manifest)
