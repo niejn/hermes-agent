@@ -43,9 +43,7 @@ def load_hosted_profiles(plugin_dir: Path, module_name: str, *, archive: HostedR
     # One address for the extraction and the proxies, taken first: a profile link repointed while the extraction
     # runs would otherwise pair one installation's profiles with another directory's copy of the path.
     address = _host_address(Path(plugin_dir))
-    manifest = _loaded_manifest(Path(address))  # read once, for the life of the proxies
-    if archive is not None:
-        archive.check_manifest(Path(address))
+    manifest = _loaded_manifest(Path(address), archive)  # one identity for the life of the proxies
     payload = _cached_extraction(Path(address), module_name, archive)
     if payload.get("error"):
         raise PluginHostUnavailable(str(payload["error"]))
@@ -56,11 +54,11 @@ def load_hosted_profiles(plugin_dir: Path, module_name: str, *, archive: HostedR
     return hosted, in_process
 
 
-def _loaded_manifest(plugin_dir: Path) -> PluginManifest | None:
+def _loaded_manifest(plugin_dir: Path, archive: HostedRevision | None) -> PluginManifest | None:
     """The package's manifest, or None: a plugin that only calls ``register_provider`` loads without a valid one."""
     from hermes_cli.plugin_sdk.services import model_manifest
     try:
-        return model_manifest(plugin_dir)
+        return model_manifest(plugin_dir, frozen=archive._sources) if archive else model_manifest(plugin_dir)
     except ValueError:
         return None
 
@@ -142,19 +140,6 @@ class HostedRevision:
             shutil.copy2(source, target)
             if self._identity(source.lstat()) != self._identity(expected):
                 raise OSError(f"Provider resource changed during first call: {relative}")
-
-    def check_manifest(self, installed: Path) -> None:
-        from utils.files import read_regular_bytes
-
-        # Keep the installed path for companion ownership, but never pair a replaced
-        # manifest with a cached proxy for the old code.
-        for name in ("plugin.yaml", "plugin.yml"):
-            try:
-                content = read_regular_bytes(installed / name)
-            except FileNotFoundError:
-                content = None
-            if content != self._sources.get(Path(name)):
-                raise OSError("Provider manifest changed during discovery")
 
     def extract(self, directory: Path, module_name: str) -> dict[str, Any]:
         # Only cold caches execute plugin code. Disk can change and roll back while
@@ -346,7 +331,8 @@ def _profile_proxy(base: type, plugin_dir: str, module_name: str, entry: dict[st
         from providers.model import AcpOptions
 
         fields["acp_options"] = AcpOptions(**fields["acp_options"])
-        manifest = manifest or model_manifest(Path(plugin_dir))  # no valid manifest: raises why
+        if manifest is None:  # no valid manifest: raises why
+            manifest = model_manifest(Path(plugin_dir), frozen=archive._sources if archive else None)
         fields["_acp_env"] = ProfileModelHost(manifest).process_env
     for attr, meta in (entry.get("calls") or {}).items():
         call = _host_call(plugin_dir, module_name, name, attr, manifest, archive)

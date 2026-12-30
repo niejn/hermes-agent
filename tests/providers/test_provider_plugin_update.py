@@ -620,3 +620,45 @@ def test_hosted_extraction_during_replacement_cannot_cache_another_release(plugi
     monkeypatch.setattr(profiles, "_extract", lambda *_: pytest.fail("cache miss on rollback"))
     cached, _ = profiles.load_hosted_profiles(plugin, name, archive=profiles.HostedRevision(plugin))
     assert cached[0].base_url == first[0].base_url == "https://demo.example/one"
+
+
+def test_hosted_proxy_reads_its_captured_manifest_during_rollback(plugin, monkeypatch):
+    from hermes_cli import plugin_host_profiles as profiles
+    from hermes_cli.plugin_sdk import services
+
+    _write(plugin, 1)
+    path = plugin / "plugin.yaml"
+    original = b"\xef\xbb\xbfname: demo-provider\r\nkind: model-provider\r\nrequires_env: [ORIGINAL]\r\n"
+    path.write_bytes(original)
+    revision = profiles.HostedRevision(plugin)
+    parse = services.model_manifest
+
+    def temporary_install(*args, **kwargs):
+        path.write_bytes(original.replace(b"ORIGINAL", b"REPLACEMENT"))
+        try:
+            return parse(*args, **kwargs)
+        finally:
+            path.write_bytes(original)
+
+    monkeypatch.setattr(services, "model_manifest", temporary_install)
+    monkeypatch.setattr(profiles, "_cached_extraction", lambda *_: {"profiles": [{"name": "demo-provider"}]})
+    monkeypatch.setattr(profiles, "_profile_proxy", lambda base, address, name, entry, manifest, **kw: manifest)
+    captured, _ = profiles.load_hosted_profiles(plugin, revision.digest, archive=revision)
+    assert captured[0].requires_env == ["ORIGINAL"]
+
+
+@pytest.mark.parametrize("manifests", [(), ("plugin.yaml", "plugin.yml")])
+def test_invalid_frozen_manifest_never_borrows_a_later_valid_one(plugin, manifests):
+    from hermes_cli import plugin_host_profiles as profiles
+
+    _write(plugin, 1)
+    path = plugin / "plugin.yaml"
+    original = path.read_bytes()
+    path.unlink()
+    for name in manifests:
+        (plugin / name).write_bytes(original)
+    revision = profiles.HostedRevision(plugin)
+    (plugin / "plugin.yml").unlink(missing_ok=True)
+    path.write_bytes(original)
+    assert profiles._loaded_manifest(plugin, None) is not None
+    assert profiles._loaded_manifest(plugin, revision) is None
