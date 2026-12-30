@@ -461,6 +461,60 @@ class TestLoadIsolation:
         with pytest.raises(KeyboardInterrupt):
             PluginManager().discover_and_load()
 
+    def test_copied_thread_uses_the_child_profiles_deadline(self, hermes_home, monkeypatch):
+        """The parent returns while the other profile is registering on a copied context."""
+        import sys
+        import threading
+
+        from agent.memory_provider import spawn_context_thread
+        from hermes_cli.plugins_loader import plugin_load_parent_holds
+
+        other = hermes_home.parent / "secondary"
+        for home, name, timeout in ((hermes_home, "outer", 15), (other, "inner", 2)):
+            _write_plugin(home / "plugins", name, register_body=f"import _deadline_gate as gate; gate.{name}(ctx)")
+            (home / "config.yaml").write_text(yaml.safe_dump(
+                {"plugins": {"enabled": [name], "load_timeout_seconds": timeout}}))
+        parent = PluginManager()
+        child = PluginManager(scope_key=str(other), owner_home=other)
+        entered, returned, release, done = (threading.Event() for _ in range(4))
+        workers, locks = [], []
+
+        def outer(ctx):
+            thread = spawn_context_thread(child.discover_and_load, name="secondary-discovery")
+            workers.append(thread)
+            thread.start()
+            assert entered.wait(10)
+
+        def inner(ctx):
+            # Neither the current nor an enclosing discovery lock is safe to wait for.
+            locks.append((plugin_load_parent_holds(parent._discovery_lock),
+                          plugin_load_parent_holds(child._discovery_lock)))
+            entered.set()
+            if returned.wait(10):
+                locks.append((plugin_load_parent_holds(parent._discovery_lock),
+                              plugin_load_parent_holds(child._discovery_lock)))
+            release.wait(15)
+            ctx.register_hook("post_tool_call", lambda **kw: None)
+            done.set()
+
+        monkeypatch.setitem(sys.modules, "_deadline_gate", SimpleNamespace(outer=outer, inner=inner))
+        try:
+            parent.discover_and_load()
+            returned.set()
+            assert parent._plugins["outer"].enabled
+            workers[0].join(8)
+            assert not workers[0].is_alive(), "child discovery lost its deadline when the parent returned"
+        finally:
+            returned.set()
+            release.set()
+            if workers:
+                workers[0].join(5)
+        assert done.wait(5)
+        assert locks == [(True, True), (False, True)]
+        assert not child._plugins["inner"].enabled
+        assert "timed out after 2s" in child._plugins["inner"].error
+        assert not child._hooks.get("post_tool_call")
+
     def test_register_overrunning_load_timeout_skips_only_that_plugin(self, hermes_home, caplog):
         """A register() that never returns used to hang startup forever (#108139). Under
         ``plugins.load_timeout_seconds`` that plugin alone is recorded as failed with a named reason, its
@@ -568,7 +622,7 @@ class TestDirectoryPluginKeepsIdentityOverEntryPoint:
 
     def test_loader_and_listing_prefer_the_installed_directory(self, hermes_home, monkeypatch):
         from hermes_cli.plugins_manifest import PluginManifest
-        _write_plugin(hermes_home / "plugins", "twin")
+        installed = _write_plugin(hermes_home / "plugins", "twin")
         _enable(hermes_home, ["twin"])
         twin_ep = PluginManifest(name="twin", version="9.9.9", description="pip twin",
                                  source="entrypoint", path="twin_pkg:register", key="twin")
@@ -583,4 +637,323 @@ class TestDirectoryPluginKeepsIdentityOverEntryPoint:
         from hermes_cli.plugins_cmd import _discover_all_plugins
         rows = [r for r in _discover_all_plugins() if r[0] == "twin"]
         assert [r[3] for r in rows] == ["user"]
-        assert str(rows[0][4]).endswith("plugins/twin")
+        assert rows[0][4] == installed
+
+
+def test_capacity_deferral_retries_only_unstarted_plugins(hermes_home, monkeypatch):
+    from hermes_cli import plugins, plugins_loader
+    from hermes_cli.plugins_activation import dependency_blocked_summaries
+
+    _enable(hermes_home, ["waiting", "disabledlater"])
+    _write_plugin(hermes_home / "plugins", "waiting",
+                  {"python_dependencies": ["missing_capacity_probe_pkg"]},
+                  "ctx.register_hook('post_tool_call', lambda **kw: None)")
+    _write_plugin(hermes_home / "plugins", "disabledlater")
+    mgr = PluginManager()
+    monkeypatch.setattr(plugins, "get_plugin_manager", lambda: mgr)
+    activated = []
+    mgr.on_plugin_loaded(activated.extend)
+    # Pause out-of-lock delivery until another discovery has activated the plugin.
+    delayed = []
+    with monkeypatch.context() as patch:
+        patch.setattr(mgr, "_notify_plugin_loaded", delayed.append)
+        patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+        mgr.discover_and_load()
+        mgr.discover_and_load()
+        assert not mgr.ran() and not mgr.failed_loads()
+        assert not dependency_blocked_summaries(mgr)
+        assert plugins.failed_plugin_loads_nowait() is None
+        assert not plugins.plugin_command_absent_nowait("waiting")
+        assert not plugins.hook_unused_nowait("post_tool_call")
+        assert not activated
+    _enable(hermes_home, ["waiting"])
+    mgr.discover_and_load()
+    mgr.discover_and_load()
+    for batch in delayed:
+        mgr._notify_plugin_loaded(batch)
+    assert [row["key"] for row in activated] == ["waiting"]
+    assert len(mgr._hooks["post_tool_call"]) == 1
+    assert [p.manifest.name for p in mgr.ran()] == ["waiting"]
+    assert plugins.failed_plugin_loads_nowait() == []
+
+
+def test_capacity_retry_preserves_success_and_real_failure(hermes_home, monkeypatch):
+    from hermes_cli import plugins_loader
+
+    _enable(hermes_home, ["healthy", "broken", "pending"])
+    _write_plugin(hermes_home / "plugins", "healthy")
+    _write_plugin(hermes_home / "plugins", "broken", register_body="raise ValueError('broken')")
+    _write_plugin(hermes_home / "plugins", "pending", {"requires_plugins": ["healthy", "broken"]})
+    mgr = PluginManager()
+    load = mgr._load_plugin
+
+    def load_with_pressure(manifest):
+        if manifest.name == "pending":
+            with monkeypatch.context() as patch:
+                patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+                return load(manifest)
+        return load(manifest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mgr, "_load_plugin", load_with_pressure)
+        mgr.discover_and_load()
+    healthy, broken = mgr._plugins["healthy"], mgr._plugins["broken"]
+    assert healthy.enabled and broken.load_failed and not mgr._plugins["pending"].enabled
+    mgr.discover_and_load()
+    assert mgr._plugins["pending"].enabled
+    assert mgr._plugins["healthy"] is healthy and mgr._plugins["broken"] is broken
+    assert mgr.failed_loads() == [broken]
+
+
+def test_capacity_retry_rejects_incompatible_replacement(hermes_home, monkeypatch):
+    from hermes_cli import plugins_loader, plugins_manifest
+
+    monkeypatch.setattr(plugins_manifest, "running_hermes_version", lambda: "1.2.3")
+    _enable(hermes_home, ["upgraded"])
+    _write_plugin(
+        hermes_home / "plugins", "upgraded",
+        manifest_extra={"version": "0.1.0", "requires_hermes": ">=1.0"},
+        register_body="ctx.register_hook('post_tool_call', lambda **kw: 'v1')",
+    )
+    mgr = PluginManager()
+    with monkeypatch.context() as patch:
+        patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+        mgr.discover_and_load()
+    assert mgr._plugins["upgraded"].capacity_deferred
+    assert not mgr._plugins["upgraded"].enabled
+
+    _write_plugin(
+        hermes_home / "plugins", "upgraded",
+        manifest_extra={"version": "0.2.0", "requires_hermes": ">=999.0"},
+        register_body="ctx.register_hook('post_tool_call', lambda **kw: 'v2')",
+    )
+    mgr.discover_and_load()
+    loaded = mgr._plugins["upgraded"]
+    assert not loaded.enabled
+    assert not loaded.capacity_deferred
+    assert loaded.manifest.version == "0.2.0"
+    assert "requires hermes >=999.0" in (loaded.error or "")
+    assert not mgr._hooks.get("post_tool_call")
+
+
+def test_capacity_retry_evicts_removed_plugin(hermes_home, monkeypatch):
+    import shutil
+    from hermes_cli import plugins_loader
+
+    _enable(hermes_home, ["vanished"])
+    plugin_dir = _write_plugin(
+        hermes_home / "plugins", "vanished",
+        register_body="ctx.register_hook('post_tool_call', lambda **kw: 'gone')",
+    )
+    mgr = PluginManager()
+    with monkeypatch.context() as patch:
+        patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+        mgr.discover_and_load()
+    assert mgr._plugins["vanished"].capacity_deferred
+
+    shutil.rmtree(plugin_dir)
+    mgr.discover_and_load()
+    assert "vanished" not in mgr._plugins
+    assert "vanished" not in mgr.installed_manifests()
+    assert not mgr.ran()
+    assert not mgr._hooks.get("post_tool_call")
+
+
+def test_capacity_retry_admits_shadowing_winner_without_reloading_healthy(hermes_home, tmp_path, monkeypatch):
+    from hermes_cli import plugins_loader
+
+    bundled = tmp_path / "empty-bundled"
+    _enable(hermes_home, ["healthy", "shadowed"])
+    _write_plugin(
+        hermes_home / "plugins", "healthy",
+        register_body="ctx.register_hook('pre_tool_call', lambda **kw: 'healthy')",
+    )
+    _write_plugin(
+        bundled, "shadowed",
+        manifest_extra={"version": "0.1.0"},
+        register_body="ctx.register_hook('post_tool_call', lambda **kw: 'bundled-v1')",
+    )
+    mgr = PluginManager()
+    load = mgr._load_plugin
+
+    def defer_shadowed(manifest):
+        if manifest.name == "shadowed":
+            with monkeypatch.context() as patch:
+                patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+                return load(manifest)
+        return load(manifest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mgr, "_load_plugin", defer_shadowed)
+        mgr.discover_and_load()
+
+    healthy = mgr._plugins["healthy"]
+    assert healthy.enabled
+    assert mgr._plugins["shadowed"].capacity_deferred
+    assert len(mgr._hooks["pre_tool_call"]) == 1
+
+    _write_plugin(
+        hermes_home / "plugins", "shadowed",
+        manifest_extra={"version": "0.2.0"},
+        register_body="ctx.register_hook('post_tool_call', lambda **kw: 'user-v2')",
+    )
+    mgr.discover_and_load()
+    loaded = mgr._plugins["shadowed"]
+    assert loaded.enabled
+    assert not loaded.capacity_deferred
+    assert loaded.manifest.source == "user"
+    assert loaded.manifest.version == "0.2.0"
+    assert mgr.installed_manifests()["shadowed"].source == "user"
+    assert [cb() for cb in mgr._hooks["post_tool_call"]] == ["user-v2"]
+    assert mgr._plugins["healthy"] is healthy
+    assert len(mgr._hooks["pre_tool_call"]) == 1
+
+
+def test_capacity_retry_model_provider_placeholder_does_not_fire_on_plugin_loaded(hermes_home, monkeypatch):
+    from hermes_cli import plugins_loader
+
+    _enable(hermes_home, ["provider_shift"])
+    _write_plugin(hermes_home / "plugins", "provider_shift", manifest_extra={"version": "0.1.0"})
+    mgr = PluginManager()
+    activated = []
+    mgr.on_plugin_loaded(activated.extend)
+    with monkeypatch.context() as patch:
+        patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+        mgr.discover_and_load()
+    assert mgr._plugins["provider_shift"].capacity_deferred
+    assert activated == []
+
+    _write_plugin(
+        hermes_home / "plugins", "provider_shift",
+        manifest_extra={"version": "0.2.0", "kind": "model-provider"},
+    )
+    mgr.discover_and_load()
+    loaded = mgr._plugins["provider_shift"]
+    assert loaded.enabled
+    assert loaded.manifest.kind == "model-provider"
+    assert not loaded.capacity_deferred
+    assert activated == []
+
+
+def test_capacity_retry_order_isolated_from_loaded_cycle(hermes_home, monkeypatch):
+    from hermes_cli import plugins_loader
+
+    _enable(hermes_home, ["cyc_a", "cyc_b", "a_first", "z_dep"])
+    _write_plugin(hermes_home / "plugins", "cyc_a", manifest_extra={"requires_plugins": ["cyc_b"]})
+    _write_plugin(hermes_home / "plugins", "cyc_b", manifest_extra={"requires_plugins": ["cyc_a"]})
+    _write_plugin(
+        hermes_home / "plugins", "a_first",
+        manifest_extra={"requires_plugins": ["z_dep", "cyc_a"]},
+        register_body="import sys; sys._retry_order.append('a_first')",
+    )
+    _write_plugin(
+        hermes_home / "plugins", "z_dep",
+        register_body="import sys; sys._retry_order.append('z_dep')",
+    )
+    mgr = PluginManager()
+    load = mgr._load_plugin
+
+    def defer_pending(manifest):
+        if manifest.name in {"a_first", "z_dep"}:
+            with monkeypatch.context() as patch:
+                patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+                return load(manifest)
+        return load(manifest)
+
+    import sys
+    sys._retry_order = []
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(mgr, "_load_plugin", defer_pending)
+            mgr.discover_and_load()
+        assert mgr._plugins["cyc_a"].enabled and mgr._plugins["cyc_b"].enabled
+        assert mgr._plugins["a_first"].capacity_deferred and mgr._plugins["z_dep"].capacity_deferred
+
+        mgr.discover_and_load()
+        assert sys._retry_order == ["z_dep", "a_first"]
+    finally:
+        del sys._retry_order
+
+
+def test_capacity_retry_partial_capacity_preserves_still_deferred(hermes_home, monkeypatch):
+    from hermes_cli import plugins_loader
+
+    _enable(hermes_home, ["healthy", "first_waiter", "second_waiter"])
+    _write_plugin(
+        hermes_home / "plugins", "healthy",
+        register_body="ctx.register_hook('pre_tool_call', lambda **kw: 'healthy')",
+    )
+    _write_plugin(
+        hermes_home / "plugins", "first_waiter",
+        register_body="ctx.register_hook('post_tool_call', lambda **kw: 'first')",
+    )
+    _write_plugin(
+        hermes_home / "plugins", "second_waiter",
+        register_body="ctx.register_hook('post_tool_call', lambda **kw: 'second')",
+    )
+    mgr = PluginManager()
+    activated = []
+    mgr.on_plugin_loaded(activated.extend)
+    real_load = mgr._load_plugin
+
+    def defer_names(blocked):
+        def _load(manifest):
+            if manifest.name in blocked:
+                with monkeypatch.context() as patch:
+                    patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+                    return real_load(manifest)
+            return real_load(manifest)
+        return _load
+
+    # Pass 1: healthy loads; both waiters are capacity-deferred.
+    with monkeypatch.context() as patch:
+        patch.setattr(mgr, "_load_plugin", defer_names({"first_waiter", "second_waiter"}))
+        mgr.discover_and_load()
+    healthy = mgr._plugins["healthy"]
+    assert healthy.enabled
+    assert mgr._plugins["first_waiter"].capacity_deferred
+    assert mgr._plugins["second_waiter"].capacity_deferred
+
+    # Pass 2: partial capacity — first_waiter activates, second_waiter stays capacity_deferred.
+    with monkeypatch.context() as patch:
+        patch.setattr(mgr, "_load_plugin", defer_names({"second_waiter"}))
+        mgr.discover_and_load()
+    first = mgr._plugins["first_waiter"]
+    second = mgr._plugins["second_waiter"]
+    assert first.enabled and not first.capacity_deferred
+    assert second.capacity_deferred and not second.enabled and not second.load_failed
+    assert mgr._plugins["healthy"] is healthy
+    assert len(mgr._hooks["pre_tool_call"]) == 1
+    assert [row["key"] for row in activated] == ["healthy", "first_waiter"]
+
+    # Pass 3: full capacity — second_waiter activates without reloading healthy or first_waiter.
+    mgr.discover_and_load()
+    assert mgr._plugins["second_waiter"].enabled
+    assert not mgr._plugins["second_waiter"].capacity_deferred
+    assert mgr._plugins["healthy"] is healthy
+    assert mgr._plugins["first_waiter"] is first
+    assert len(mgr._hooks["pre_tool_call"]) == 1
+    assert [row["key"] for row in activated] == ["healthy", "first_waiter", "second_waiter"]
+    assert [cb() for cb in mgr._hooks["post_tool_call"]] == ["first", "second"]
+
+
+def test_capacity_retry_evicts_malformed_manifest(hermes_home, monkeypatch):
+    from hermes_cli import plugins_loader
+
+    _enable(hermes_home, ["corrupted"])
+    plugin_dir = _write_plugin(
+        hermes_home / "plugins", "corrupted",
+        register_body="ctx.register_hook('post_tool_call', lambda **kw: 'stale')",
+    )
+    mgr = PluginManager()
+    with monkeypatch.context() as patch:
+        patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+        mgr.discover_and_load()
+    assert mgr._plugins["corrupted"].capacity_deferred
+
+    (plugin_dir / "plugin.yaml").write_text(":::[\ninvalid: yaml: ::\n", encoding="utf-8")
+    mgr.discover_and_load()
+    assert "corrupted" not in mgr._plugins
+    assert "corrupted" not in mgr.installed_manifests()
+    assert not mgr.ran()
+    assert not mgr._hooks.get("post_tool_call")
