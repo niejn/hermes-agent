@@ -616,7 +616,7 @@ def adopt_published_for(plugin_dir: Path) -> None:
 
 class PluginLoaderMixin:
     _publication_index: dict | None
-    _staged_sources: dict[str, dict[str, bytes]]
+    _staged_sources: dict[str, dict[str, bytes] | str]
     legacy_notices: LegacyNotices
     _plugins_reloaded_listeners: list[Callable]
 
@@ -1199,7 +1199,7 @@ class PluginLoaderMixin:
             return Path(manifest.path), record, version
         return None
 
-    def _stage_managed_sources(self, staged: dict[str, dict[str, bytes]], winners: dict[str, PluginManifest],
+    def _stage_managed_sources(self, staged: dict[str, dict[str, bytes] | str], winners: dict[str, PluginManifest],
                                index: dict, disabled: set[str], enabled: set[str] | None) -> None:
         keys = frozenset(winners)
         for key, manifest in winners.items():
@@ -1208,7 +1208,12 @@ class PluginLoaderMixin:
                     or gate_manifest(manifest, disabled, enabled, keys).action != "load"
                     or hermes_fit_error(manifest) or self._runs_in_plugin_host(manifest)):
                 continue
-            staged[key] = published_sources(*package)
+            try:
+                staged[key] = published_sources(*package)
+            except (OSError, ImportError, ValueError) as exc:
+                # Pin the failure too. A teardown callback can change the directory
+                # before activation. Only the publication index invalidates the batch.
+                staged[key] = str(exc)
 
     def _initial_package(self, manifest: PluginManifest, name: str, loaded: LoadedPlugin) -> types.ModuleType:
         """Only managed user packages have an installation receipt."""
@@ -1218,6 +1223,9 @@ class PluginLoaderMixin:
             return self._load_directory_module(manifest, module_name=name)
         directory, record, version = package
         sources = self._staged_sources.get(key)
+        if isinstance(sources, str):
+            # The normal per-plugin error path records this failure and cleans its ledger.
+            raise ImportError(sources)
         if sources is None:
             sources = published_sources(directory, record, version)
         _evict_modules(name)
