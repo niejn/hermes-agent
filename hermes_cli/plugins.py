@@ -53,7 +53,7 @@ from hermes_cli.plugins_loader import (
     PluginHomeMoved, PluginLoaderMixin, _BARE_MODULE_SCOPE, _MODULE_NAMESPACE_LOCK, _NS_PARENT, _evict_modules,
     _plugin_home_scope, _serialized_replacement, evict_home_modules, in_plugin_load_worker,
 )
-from hermes_cli.plugins_revision import ReloadFailure, ReloadResult
+from hermes_cli.plugins_revision import ReloadFailure, ReloadResult, scan_publication
 from hermes_cli.plugins_dispatch import (
     HERMES_EVENT_NAMESPACE, PLUGIN_SECTIONS_END, PLUGIN_SECTIONS_START,
     SYSTEM_PROMPT_SECTION_POSITIONS, _EVENT_EMIT_DEPTH_CAP, _EVENT_PENDING_CAP,
@@ -766,11 +766,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         with self._discovery_lock, _plugin_home_scope(self.owner_home), self._callbacks_kept_during_sweep(force):
             if self._discovered and not force:
                 return
-            # ``on_plugin_loaded`` reports the plugins this sweep loads that the process did not have before
-            # (boot: everything; a mid-run install/enable: just the newcomer), keyed on the pre-sweep set.
-            # ``on_plugins_reloaded`` reports previously-loaded plugins that were activated again or unloaded
-            # so live adapters re-wire even when no newcomer appeared (#166360). Each activation has its own
-            # record; the module may be reused (unchanged SDK package) or absent (plugin host).
+            # Compare activation records, since an SDK module may be reused or hosted elsewhere.
             loaded_before = {k: p for k, p in self._plugins.items() if not p.error and not p.deferred}
             # Read before the scan: a tree that moves while the sweep runs differs at the next compare.
             signature = plugin_tree_signature()
@@ -778,7 +774,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # A concurrent publication must leave the previous sweep callable and eligible
             # for another rescan. Safe mode still tears down without scanning plugins.
             staged: dict[str, dict[str, bytes] | str] = {}
-            candidate = self._scan_publication(staged) if force and not safe_mode else None
+            candidate = scan_publication(self, staged) if force and not safe_mode else None
             if force:
                 self.unload()  # the ledger owns teardown of process-global registries
             self.tree_signature = signature
@@ -787,9 +783,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                 logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
                 self._discovered = self._sweep_finished = True
                 return
-            # Flag set up front as a re-entrancy guard (register() can trigger discovery again) but
-            # reset on failure so a failed scan is NOT cached as "discovered with an empty registry"
-            # — callers swallow the exception and would be stranded on the early return above.
+            # Guard register() re-entry, but never cache a failed scan as an empty registry.
             self._discovered = True
             try:
                 self._staged_sources = staged
@@ -920,26 +914,10 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # bundled key from another directory (resolve_manifest_winners).
         return resolve_manifest_winners(manifests)
 
-    def _scan_publication(self, staged: dict[str, dict[str, bytes] | str] | None = None) -> tuple[dict, dict[str, PluginManifest]]:
-        """Stage the winning manifests without changing the live manager."""
-        from pm.environments import published_plugin_records
-
-        index = published_plugin_records(self.owner_home)
-        winners = self._winning_manifests()
-        if index != published_plugin_records(self.owner_home):
-            raise BlockingIOError("Plugin publication changed during discovery")
-        if staged is not None and index:
-            # Unload callbacks can span a second publication. Pin eligible Python packages
-            # before teardown so both their entry points and lazy imports match this scan.
-            self._stage_managed_sources(staged, winners, index, _get_disabled_plugins(), _get_enabled_plugins())
-            if index != published_plugin_records(self.owner_home):
-                raise BlockingIOError("Plugin publication changed while staging sources")
-        return index, winners
-
     def _discover_and_load_inner(self) -> None:
         """Activate a forced sweep's staged manifests, or scan on first discovery."""
         if self._installed_manifests is None:
-            self._publication_index, self._installed_manifests = self._scan_publication()
+            self._publication_index, self._installed_manifests = scan_publication(self)
         winners = self._installed_manifests
         disabled = _get_disabled_plugins()
         enabled = _get_enabled_plugins()  # None = opt-in default (nothing enabled)
@@ -950,8 +928,19 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                            "for an explicit user-file override",
                            ", ".join(stale_relay_keys), RELAY_PLUGINS_CONFIG_ENV)
         # Gate the winners, then load survivors in requires_plugins order (see resolve_plugin_load_order).
-        to_load = {k: m for k, m in winners.items() if self._gate_manifest(m, disabled, enabled, frozenset(winners))}
+        index = self._publication_index or {}
+
+        def superseded(key: str) -> bool:
+            # Never pair an outer manifest with a nested sweep's publication.
+            # Unmanaged loads keep their existing reentrant lifecycle.
+            return self._installed_manifests is not winners and (key in index or key in (self._publication_index or {}))
+
+        keys = frozenset(winners)
+        to_load = {key: m for key, m in winners.items()
+                   if not superseded(key) and self._gate_manifest(m, disabled, enabled, keys)}
         for lookup_key in resolve_plugin_load_order(to_load):
+            if superseded(lookup_key):
+                continue
             manifest = to_load[lookup_key]
             self._warn_python_dependencies(manifest)
             self._validate_plugin_config_schema(manifest)

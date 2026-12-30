@@ -18,7 +18,11 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from hermes_cli.plugins import PluginManager
+    from hermes_cli.plugins_manifest import PluginManifest
 
 # Never source: bytecode and vendored front-end packages.
 _SKIP_DIRS = frozenset({"__pycache__", "node_modules"})
@@ -89,6 +93,26 @@ class ReloadFailure:
         prior = previous.delay if previous is not None and previous.version == version else 0
         delay = min(900, 2 * prior) if prior else 60
         return cls(version, delay, time.monotonic() + delay)
+
+
+def scan_publication(
+    manager: PluginManager, staged: dict[str, dict[str, bytes] | str] | None = None,
+) -> tuple[dict, dict[str, PluginManifest]]:
+    """Stage the winning manifests without changing the live manager."""
+    from hermes_cli.plugins_discovery import _get_disabled_plugins, _get_enabled_plugins
+    from pm.environments import published_plugin_records
+
+    index = published_plugin_records(manager.owner_home)
+    winners = manager._winning_manifests()
+    if index != published_plugin_records(manager.owner_home):
+        raise BlockingIOError("Plugin publication changed during discovery")
+    if staged is not None and index:
+        # Unload callbacks can span a second publication. Pin eligible Python packages
+        # before teardown so both their entry points and lazy imports match this scan.
+        manager._stage_managed_sources(staged, winners, index, _get_disabled_plugins(), _get_enabled_plugins())
+        if index != published_plugin_records(manager.owner_home):
+            raise BlockingIOError("Plugin publication changed while staging sources")
+    return index, winners
 
 
 def publication_versions(home: Path) -> dict[str, tuple[int, str]]:

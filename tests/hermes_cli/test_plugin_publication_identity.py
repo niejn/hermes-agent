@@ -63,6 +63,34 @@ def test_first_generation_lazy_import(active, broken):
     assert registry.get_entry("reload_alpha_one").handler({}) == (1 if broken else 2)
 
 
+def test_nested_force_supersedes_the_outer_sweeps_remaining_packages(active, tmp_path, monkeypatch):
+    manager, root = active
+    calls = tmp_path / "beta-registrations"
+
+    def publish_beta(version):
+        _publish(root, "reload_beta", version,
+                 f"    with open({str(calls)!r}, 'a') as log:\n        log.write('{version}\\n')\n")
+
+    publish_beta(2)
+    load = manager._load_plugin
+
+    def load_and_rescan(manifest):
+        load(manifest)
+        if manifest.name == "reload_alpha":
+            # The first activation completed, but the outer sweep still has beta V2 queued.
+            # Let the nested sweep perform real registration, without recursively entering this hook.
+            monkeypatch.setattr(manager, "_load_plugin", load)
+            publish_beta(3)
+            manager.discover_and_load(force=True)
+
+    monkeypatch.setattr(manager, "_load_plugin", load_and_rescan)
+    manager.discover_and_load(force=True)
+    assert calls.read_text().splitlines() == ["3"]
+    assert manager._plugins["reload_beta"].manifest.version == "1.3"
+    beta = registry.get_entry("reload_beta_one")
+    assert beta is not None and beta.handler({}) == 3
+
+
 def test_force_reload_pins_managed_sources_before_unload_callbacks(active):
     manager, root = active
     _publish(root, "reload_alpha", 2)
