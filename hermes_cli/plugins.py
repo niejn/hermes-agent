@@ -739,7 +739,10 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             disabled, enabled = _get_disabled_plugins(), _get_enabled_plugins()
             keys = frozenset(winners)
             to_load: dict[str, PluginManifest] = {}
+            # A nested force sweep replaces the entire pending set, including its publication index.
             for key in pending_keys:
+                if self._installed_manifests is not winners:
+                    break
                 manifest = winners.get(key)
                 if manifest is None:
                     self._plugins.pop(key, None)
@@ -756,6 +759,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             if to_load:
                 satisfied = {k: p.manifest for k, p in self._plugins.items() if p.enabled}
                 for key in resolve_plugin_load_order(to_load, satisfied=satisfied):
+                    if self._installed_manifests is not winners:
+                        break
                     manifest = to_load[key]
                     self._warn_python_dependencies(manifest)
                     self._validate_plugin_config_schema(manifest)
@@ -802,14 +807,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # The initial dotenv load ran before plugins registered their secret sources.
             self._refresh_secret_sources_after_discovery()
             if force:
-                # config.yaml shell hooks / outbound webhooks live in ``_hooks`` but are
-                # config-owned; unload() wiped them and cannot restore them.
-                # Re-register so force-reload is symmetric (#60036; tracking #64178 — salvaged from PR
-                # #64188; outbound webhooks added per #92682 review).
+                # Rebuild config-owned hooks cleared by unload (#60036, #92682).
                 self._re_register_config_hooks_after_force()
-                # Model providers load through providers/ discovery, which this sweep skips: re-scan
-                # this home's provider plugins too, so an updated one reloads now (#153300). A
-                # process that never imported providers has nothing stale to reload.
+                # Provider discovery is separate and only needed for live providers (#153300).
                 if (providers := sys.modules.get("providers")) is not None:
                     providers.refresh_bound_home()
         except BaseException:

@@ -104,7 +104,8 @@ def test_capacity_retry_pairs_replaced_manifest_with_latest_publication(active, 
     assert entry is not None and entry.handler({}) == 2
 
 
-def test_nested_force_supersedes_the_outer_sweeps_remaining_packages(active, tmp_path, monkeypatch):
+@pytest.mark.parametrize("capacity_retry", [False, True])
+def test_nested_force_supersedes_the_outer_sweeps_remaining_packages(active, tmp_path, monkeypatch, capacity_retry):
     manager, root = active
     calls = tmp_path / "beta-registrations"
 
@@ -113,6 +114,11 @@ def test_nested_force_supersedes_the_outer_sweeps_remaining_packages(active, tmp
                  f"    with open({str(calls)!r}, 'a') as log:\n        log.write('{version}\\n')\n")
 
     publish_beta(2)
+    if capacity_retry:
+        with monkeypatch.context() as patch:
+            patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+            manager.discover_and_load(force=True)
+            assert manager._plugins["reload_beta"].capacity_deferred
     load = manager._load_plugin
 
     def load_and_rescan(manifest):
@@ -125,7 +131,7 @@ def test_nested_force_supersedes_the_outer_sweeps_remaining_packages(active, tmp
             manager.discover_and_load(force=True)
 
     monkeypatch.setattr(manager, "_load_plugin", load_and_rescan)
-    manager.discover_and_load(force=True)
+    manager.discover_and_load(force=not capacity_retry)
     assert calls.read_text().splitlines() == ["3"]
     assert manager._plugins["reload_beta"].manifest.version == "1.3"
     beta = registry.get_entry("reload_beta_one")
