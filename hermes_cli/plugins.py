@@ -21,6 +21,7 @@ import sys
 import threading
 import types
 from contextlib import contextmanager, suppress
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -267,16 +268,14 @@ class _ToolReloadContext(PluginContext):
 
     @staticmethod
     def _same_contract(previous, bound: dict) -> bool:
-        # Mirror ToolRegistry's normalization. Dynamic validation or availability callbacks
-        # cannot be proven equivalent across imports, so they require fresh activation.
+        # Dynamic callbacks must keep their identity across imports.
         return (previous.toolset == bound["toolset"] and previous.schema == bound["schema"]
                 and previous.check_fn is bound["check_fn"] and previous.is_async == bound["is_async"]
                 and previous.requires_env == (bound["requires_env"] or [])
                 and previous.emoji == bound["emoji"]
                 and previous.description == (bound["description"] or bound["schema"].get("description", ""))
                 and previous.strict_args == bound["strict_args"] and previous.validate_args is bound["validate_args"]
-                and bound["default_platforms"] is not None
-                and previous.default_platforms == frozenset(map(str, bound["default_platforms"])))
+                and previous.default_platforms == bound["default_platforms"])
 
     def _stage_registration(self, method, *args, **kwargs):
         from inspect import signature
@@ -287,16 +286,18 @@ class _ToolReloadContext(PluginContext):
         call = signature(method).bind(self, *args, **kwargs)
         call.apply_defaults()
         bound = call.arguments
-        name = bound["name"]
-        previous = self.entries.get(name)
-        if (previous is None or name in self.pending or bound.get("override")
-                or not self._same_contract(previous, bound)
-                or not callable(bound["handler"])):
+        # Freeze only contract data. A plugin may reuse its lists before publish runs.
+        bound.update(schema=deepcopy(bound["schema"]), requires_env=list(bound["requires_env"] or ()))
+        if (platforms := bound["default_platforms"]) is not None:
+            bound["default_platforms"] = frozenset(map(str, platforms))
+        previous = self.entries.get(name := bound["name"])
+        if (previous is None or name in self.pending or bound["override"]
+                or not self._same_contract(previous, bound) or not callable(bound["handler"])):
             self.refused = True
             raise ValueError("A changed tool interface requires a fresh activation")
 
         def publish():
-            actual = method(self, *args, **kwargs)
+            actual = method(*call.args, **call.kwargs)
             if actual is None:
                 raise ValueError("Tool replacement was refused")
             handle.release = actual.dispose
@@ -593,8 +594,7 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             versions = publication_versions(self.owner_home)
             manifests = resolve_manifest_winners(self._collect_directory_manifests())
             for key in sorted(keys & versions.keys() & manifests.keys()):
-                # A manager owns one profile. Share a single attempt for the same receipt,
-                # including failures, without blocking discovery or other plugins during imports.
+                # Share one attempt per receipt without blocking discovery during imports.
                 request = (key, versions[key])
                 attempt = Future()
                 with self._discovery_lock:

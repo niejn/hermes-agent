@@ -17,7 +17,8 @@ from pm.store import tree_digest
 from tools.registry import registry
 
 
-def _publish(root: Path, name: str, version: int, extra: str = "", options: str = "", *, before: str = "") -> None:
+def _publish(root: Path, name: str, version: int, extra: str = "", options: str = "", *,
+             before: str = "", schema: str = "{'name': name}") -> None:
     directory = root / name
     directory.mkdir(exist_ok=True)
     (directory / "plugin.yaml").write_text(f"name: {name}\nversion: '1.{version}'\n", encoding="utf-8")
@@ -32,7 +33,7 @@ def _publish(root: Path, name: str, version: int, extra: str = "", options: str 
         "def register(ctx):\n"
         f"{before}"
         f"    for name in ('{name}_one', '{name}_two'):\n"
-        f"        handles.append(ctx.register_tool(name, '{name}', {{'name': name}}, handler{options}))\n"
+        f"        handles.append(ctx.register_tool(name, '{name}', {schema}, handler{options}))\n"
         + extra, encoding="utf-8",
     )
     index = root / ".install-metadata.json"
@@ -302,6 +303,25 @@ def test_failed_publication_is_not_a_request_for_full_discovery(active):
     assert activate_published(manager, "reload_alpha") is False
     assert registry.get_entry("reload_alpha_one") is previous
     assert previous.handler({}) == 1
+
+
+@pytest.mark.parametrize("platforms", ["platforms", "iter(platforms)"])
+def test_replacement_publishes_the_same_contract_it_validated(active, platforms):
+    manager, root = active
+    before = "    platforms = ['telegram']\n    required = ['TOKEN']\n    parameters = {'type': 'object'}\n"
+    schema = "{'name': name, 'parameters': parameters}"
+    _publish(root, "reload_alpha", 2, before=before, schema=schema,
+             options=", requires_env=required, default_platforms=platforms")
+    manager.discover_and_load(force=True)
+    _publish(root, "reload_alpha", 3, before=before, schema=schema,
+             options=f", requires_env=required, default_platforms={platforms}",
+             extra="    platforms.clear()\n    required.clear()\n    parameters.clear()\n")
+    assert manager.reload_changed_plugins({"reload_alpha"}) == {"reload_alpha"}
+    entry = registry.get_entry("reload_alpha_one")
+    assert entry.handler({}) == 3
+    assert entry.default_platforms == {"telegram"}
+    assert entry.requires_env == ["TOKEN"]
+    assert entry.schema["parameters"] == {"type": "object"}
 
 
 def test_caught_invalid_platforms_cannot_be_retried_as_an_unrestricted_tool(active):
