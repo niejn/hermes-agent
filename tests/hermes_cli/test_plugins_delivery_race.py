@@ -5,7 +5,6 @@ the sweep, read the still-empty registry, and conclude no plugin listens. Invari
 for a bounded time, and a sweep that never ends costs one wait rather than every later hook.
 """
 import asyncio
-import sys
 import threading
 
 import pytest
@@ -41,21 +40,26 @@ def held_sweep(monkeypatch):
             thread.join(timeout=10)
 
 
-def _thread_in_function(thread_id: int | None, name: str) -> bool:
-    frame = sys._current_frames().get(thread_id) if thread_id is not None else None
-    while frame is not None:
-        if frame.f_code.co_name == name:
-            return True
-        frame = frame.f_back
-    return False
+def test_a_delivery_during_another_threads_first_sweep_waits_for_it(held_sweep, monkeypatch):
+    threads, results, release, manager = held_sweep
+    contended = threading.Event()
+    acquire = manager._discovery_lock.acquire
 
+    def observe_acquire(blocking=True, timeout=-1):
+        # Probe the actual sweep lock before releasing the first delivery. Entering
+        # the delivery function alone doesn't prove the waiter reached this lock.
+        if threading.current_thread() is threads["waiting"] and blocking and timeout > 0:
+            if acquire(blocking=False):
+                return True
+            contended.set()
+        return acquire(blocking, timeout)
 
-def test_a_delivery_during_another_threads_first_sweep_waits_for_it(held_sweep):
-    threads, results, release, _manager = held_sweep
+    monkeypatch.setattr(manager._discovery_lock, "acquire", observe_acquire)
     threads["waiting"].start()
-    # Either the delivery already returned (the bug) or it is parked in _delivery_manager on the sweep's lock.
-    wait_until(lambda: not threads["waiting"].is_alive() or _thread_in_function(threads["waiting"].ident, "_delivery_manager"),
-        what="the second delivery to return or wait for the sweep")
+    wait_until(lambda: contended.is_set() or not threads["waiting"].is_alive(),
+               what="the second delivery to return or wait for the sweep")
+    assert contended.is_set(), "the second delivery skipped the bounded wait"
+    assert "waiting" not in results
     release.set()
     for thread in threads.values():
         thread.join(timeout=10)
