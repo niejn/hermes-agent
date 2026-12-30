@@ -216,17 +216,18 @@ def activate_published(manager: Any, key: str) -> bool | None:
             return None
         with manager._discovery_lock:
             current = manager._plugins.get(key)
-            if current is not None and current.publication == version:
-                return True
+            # A receipt is attached before import. Failed loads still need discovery.
             if current is None or not current.enabled or current.error:
                 return None
+            if current.publication == version:
+                return True
             if not can_reload(key):
                 return False
         if key in manager.reload_changed_plugins({key}):
             return True
         with manager._discovery_lock:
             current = manager._plugins.get(key)
-            return current is not None and current.publication == version
+            return current is not None and current.enabled and not current.error and current.publication == version
     except (OSError, ValueError):
         return False
 
