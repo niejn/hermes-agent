@@ -64,6 +64,26 @@ def test_first_generation_lazy_import(active, broken):
     assert registry.get_entry("reload_alpha_one").handler({}) == (1 if broken else 2)
 
 
+def test_force_reload_pins_managed_sources_before_unload_callbacks(active):
+    manager, root = active
+    _publish(root, "reload_alpha", 2)
+    # Teardown can take long enough for another publisher to finish. Make this
+    # deterministic by advancing the real receipt from an actual unload callback.
+    ctx = plugins.PluginContext(manager._plugins["reload_beta"].manifest, manager)
+    ctx.on_unload(lambda: _publish(root, "reload_alpha", 3))
+    manager.discover_and_load(force=True)
+    assert json.loads((root / ".install-metadata.json").read_bytes())["reload_alpha"]["generation"] == 3
+    pinned = registry.get_entry("reload_alpha_one")
+    assert pinned is not None and pinned.handler({}) == 2
+    assert manager._plugins["reload_alpha"].manifest.version == "1.2"
+    beta = registry.get_entry("reload_beta_one")
+    assert beta is not None and beta.handler({}) == 1
+    reconcile_publications(manager, audit=False)
+    current = registry.get_entry("reload_alpha_one")
+    assert current is not None and current.handler({}) == 3
+    assert pinned.handler({}) == 2
+
+
 def test_manifest_only_update(active):
     manager, root = active
     directory = root / "reload_alpha"
