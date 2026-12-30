@@ -201,34 +201,41 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
         releasing: Optional[asyncio.Future] = None
         checking: Optional[asyncio.Task] = None
         tick = 0
-        while self._running:
-            await asyncio.sleep(interval)
-            if not self._running:
-                return
-            try:
-                await self._sync_hooks_on_consent_change()
-                # Every gateway: the launch profile's own platforms follow its config/.env too.
-                await self._reconcile_primary_platforms_if_changed()
-                await self._reconcile_cron_scheduler()
-                # One background pass at a time, after startup. Slow media cannot stall the loop.
-                multiplex = self._multiplex_on()  # ty: ignore[missing-attribute] -- supplied by GatewayRunner
-                if checking is None or checking.done():
-                    from hermes_constants import get_process_hermes_home
-                    homes = (get_process_hermes_home(), *(self._served_profile_homes or {}).values())
-                    checking = asyncio.create_task(asyncio.to_thread(
-                        _watch_plugin_updates, tuple(dict.fromkeys(map(Path, homes))), multiplex, tick % 10 == 0))
-                    tick += 1
-                # Not awaited: it runs plugin code, and a plugin that hangs must not end the rescans.
-                if releasing is None or releasing.done():
-                    releasing = asyncio.ensure_future(asyncio.to_thread(_release_retired_homes, self._homes_in_service()))
-                # A standalone gateway never runs a profile reconcile from the watcher, unless it is the
-                # single-profile boot that starts multiplexing in place for a newly created profile.
-                if multiplex or await self._multiplex_for_added_profile():
-                    await self.reconcile_served_profiles(reason="watcher")
-            except asyncio.CancelledError:
-                raise
-            except (Exception, ConfigBackendUnavailable):  # a config outage is a SystemExit by design
-                logger.warning("Served-profile reconcile failed; retrying next cycle", exc_info=True)
+        try:
+            while self._running:
+                await asyncio.sleep(interval)
+                if not self._running:
+                    return
+                try:
+                    await self._sync_hooks_on_consent_change()
+                    # Every gateway: the launch profile's own platforms follow its config/.env too.
+                    await self._reconcile_primary_platforms_if_changed()
+                    await self._reconcile_cron_scheduler()
+                    # One background pass at a time, after startup. Slow media cannot stall the loop.
+                    multiplex = self._multiplex_on()  # ty: ignore[missing-attribute] -- supplied by GatewayRunner
+                    if checking is None or checking.done():
+                        from hermes_constants import get_process_hermes_home
+                        homes = (get_process_hermes_home(), *(self._served_profile_homes or {}).values())
+                        checking = asyncio.create_task(asyncio.to_thread(
+                            _watch_plugin_updates, tuple(dict.fromkeys(map(Path, homes))), multiplex, tick % 10 == 0))
+                        tick += 1
+                    # Not awaited: it runs plugin code, and a plugin that hangs must not end the rescans.
+                    if releasing is None or releasing.done():
+                        releasing = asyncio.ensure_future(asyncio.to_thread(_release_retired_homes, self._homes_in_service()))
+                    # A standalone gateway never runs a profile reconcile from the watcher, unless it is the
+                    # single-profile boot that starts multiplexing in place for a newly created profile.
+                    if multiplex or await self._multiplex_for_added_profile():
+                        await self.reconcile_served_profiles(reason="watcher")
+                except asyncio.CancelledError:
+                    raise
+                except (Exception, ConfigBackendUnavailable):  # a config outage is a SystemExit by design
+                    logger.warning("Served-profile reconcile failed; retrying next cycle", exc_info=True)
+        finally:
+            # Drain the asyncio wrappers without waiting for plugin code already running in a thread.
+            workers = [task for task in (checking, releasing) if task is not None]
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
 
     async def _reconcile_cron_scheduler(self) -> None:
         """A second profile on the host moves an external cron provider to the built-in ticker even
