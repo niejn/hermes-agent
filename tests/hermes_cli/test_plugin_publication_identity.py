@@ -252,3 +252,23 @@ def test_first_install_waits_for_commit_even_without_an_index(tmp_path, monkeypa
     with pytest.raises(BlockingIOError):
         manager.discover_and_load()
     assert registry.get_entry("reload_alpha_one") is None
+
+
+def test_explicit_activation_retries_a_failed_load_of_the_same_generation(active, tmp_path, monkeypatch):
+    from hermes_cli.plugins_activation import go_live_outcome
+
+    manager, root = active
+    ready = tmp_path / "ready"
+    _publish(root, "reload_alpha", 2, f"""    from pathlib import Path
+    if not Path({str(ready)!r}).exists():
+        raise RuntimeError('not ready')
+""")
+    manager.discover_and_load(force=True)
+    assert [p.manifest.name for p in manager.failed_loads()] == ["reload_alpha"]
+    assert registry.get_entry("reload_alpha_one") is None
+
+    ready.touch()
+    monkeypatch.setattr(plugins, "get_plugin_manager", lambda: manager)
+    _, failed = go_live_outcome("reload_alpha")
+    assert not failed
+    assert registry.get_entry("reload_alpha_one").handler({}) == 2
