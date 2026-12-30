@@ -275,6 +275,7 @@ class _ToolReloadContext(PluginContext):
                 and previous.emoji == bound["emoji"]
                 and previous.description == (bound["description"] or bound["schema"].get("description", ""))
                 and previous.strict_args == bound["strict_args"] and previous.validate_args is bound["validate_args"]
+                and bound["default_platforms"] is not None
                 and previous.default_platforms == frozenset(map(str, bound["default_platforms"])))
 
     def _stage_registration(self, method, *args, **kwargs):

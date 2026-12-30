@@ -25,8 +25,10 @@ def _publish(root: Path, name: str, version: int, extra: str = "", options: str 
     (directory / "__init__.py").write_text(
         "handles = []\n"
         "def handler(args):\n"
+        "    '''Return the active version.'''\n"
         "    from .lazy import VALUE\n"
         "    return VALUE\n"
+        f"handler.version = {version}\n"
         "def register(ctx):\n"
         f"    for name in ('{name}_one', '{name}_two'):\n"
         f"        handles.append(ctx.register_tool(name, '{name}', {{'name': name}}, handler{options}))\n"
@@ -59,6 +61,17 @@ def active(tmp_path, monkeypatch):
         manager.unload()
 
 
+def test_managed_handlers_keep_metadata_across_replacement(active):
+    manager, root = active
+    old = registry.get_entry("reload_alpha_one").handler
+    _publish(root, "reload_alpha", 2)
+    assert manager.reload_changed_plugins({"reload_alpha"}) == {"reload_alpha"}
+    for version, handler in enumerate((old, registry.get_entry("reload_alpha_one").handler), 1):
+        assert handler.__name__ == handler.__qualname__ == "handler"
+        assert handler.__doc__ == "Return the active version."
+        assert handler.version == handler({}) == version
+
+
 def test_reload_only_committed_tool_set(active):
     manager, root = active
     old = registry.get_entry("reload_alpha_one")
@@ -86,6 +99,8 @@ def test_reload_only_committed_tool_set(active):
     "    raise RuntimeError('broken candidate')\n",
     "    ctx.register_hook('pre_tool_call', lambda **kw: None)\n",
     "    ctx.register_tool('unapproved_tool', 'reload_alpha', {}, lambda args: 3)\n",
+    "    try:\n        ctx.register_tool('unapproved_tool', 'reload_alpha', {}, handler=None)\n"
+    "    except (TypeError, ValueError):\n        pass\n",
 ])
 def test_rejected_reload_keeps_the_live_registrations(active, extra):
     manager, root = active
@@ -290,7 +305,7 @@ def test_failed_publication_is_not_a_request_for_full_discovery(active):
 
 @pytest.mark.parametrize("options", [
     ", requires_env=['NEW_SECRET']", ", default_platforms=('telegram',)", ", is_async=True",
-    ", description='changed'", ", check_fn=lambda: True",
+    ", description='changed'", ", check_fn=lambda: True", ", default_platforms=None",
     ", strict_args=True", ", validate_args=lambda args: None",
 ])
 def test_new_calling_or_availability_contract_requires_fresh_activation(active, options):
