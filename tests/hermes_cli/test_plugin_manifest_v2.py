@@ -659,7 +659,13 @@ def test_capacity_deferral_retries_only_unstarted_plugins(hermes_home, monkeypat
         patch.setattr(mgr, "_notify_plugin_loaded", delayed.append)
         patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
         mgr.discover_and_load()
+        # With no slot, no plugin code can have changed the next winner. A single
+        # retry batch must not rescan every installed package for every waiter.
+        from unittest.mock import Mock
+        scan = Mock(wraps=mgr._winning_manifests)
+        patch.setattr(mgr, "_winning_manifests", scan)
         mgr.discover_and_load()
+        assert scan.call_count <= 1
         assert not mgr.ran() and not mgr.failed_loads()
         assert not dependency_blocked_summaries(mgr)
         assert plugins.failed_plugin_loads_nowait() is None
@@ -734,6 +740,38 @@ def test_capacity_retry_rejects_incompatible_replacement(hermes_home, monkeypatc
     assert loaded.manifest.version == "0.2.0"
     assert "requires hermes >=999.0" in (loaded.error or "")
     assert not mgr._hooks.get("post_tool_call")
+
+
+def test_capacity_retry_rechecks_later_package_during_batch(hermes_home, monkeypatch):
+    from hermes_cli import plugins_loader, plugins_manifest
+
+    monkeypatch.setattr(plugins_manifest, "running_hermes_version", lambda: "1.2.3")
+    _enable(hermes_home, ["first", "later"])
+    plugins = hermes_home / "plugins"
+    later = _write_plugin(plugins, "later", {"requires_plugins": ["first"]})
+    # Make the replacement deterministic: it lands inside the preceding register(),
+    # after retry selected its work list and before the second package is imported.
+    replacement = yaml.safe_dump({
+        "name": "later", "version": "2.0.0", "requires_hermes": ">=999.0", "requires_plugins": ["first"],
+    })
+    payload = "from pathlib import Path\nPath(__file__).with_name('imported').touch()\ndef register(ctx): pass\n"
+    _write_plugin(plugins, "first", register_body=(
+        "from pathlib import Path\n"
+        "    later = Path(__file__).parent.parent / 'later'\n"
+        f"    (later / 'plugin.yaml').write_text({replacement!r}, encoding='utf-8')\n"
+        f"    (later / '__init__.py').write_text({payload!r}, encoding='utf-8')"
+    ))
+    mgr = PluginManager()
+    with monkeypatch.context() as patch:
+        patch.setattr(plugins_loader, "_MAX_ABANDONED_LOADERS", 0)
+        mgr.discover_and_load()
+    assert all(mgr._plugins[key].capacity_deferred for key in ("first", "later"))
+
+    mgr.discover_and_load()
+    assert mgr._plugins["first"].enabled
+    assert yaml.safe_load((later / "plugin.yaml").read_text(encoding="utf-8"))["version"] == "2.0.0"
+    assert not (later / "imported").exists()
+    assert not mgr._plugins["later"].enabled
 
 
 def test_capacity_retry_evicts_removed_plugin(hermes_home, monkeypatch):
