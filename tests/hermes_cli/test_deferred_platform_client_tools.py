@@ -578,7 +578,7 @@ class TestDeferredPlatformToolPreregistration:
 
         mgr, _, package = capacity_deferred_adapter
         old = registry.get_entry("probeplat_call")
-        assert old.handler() == "ok"
+        assert old is not None and old.handler() == "ok"
         _write_platform_plugin(package.parent, "probeplat", with_tools_module=True, tool_result="v2")
         (package / "adapter.py").write_text(
             "import _deferred_probe\n_deferred_probe.adapter_imports += 2\n", encoding="utf-8"
@@ -589,7 +589,8 @@ class TestDeferredPlatformToolPreregistration:
         mgr.discover_and_load()
         platform_registry.get("probeplat")
         assert mgr._plugins["platforms/probeplat"].enabled
-        assert registry.get_entry("probeplat_call").handler() == "v2"
+        current = registry.get_entry("probeplat_call")
+        assert current is not None and current.handler() == "v2"
         assert probe.package_execs == probe.tools_execs == 2
         assert probe.adapter_imports == 2
 

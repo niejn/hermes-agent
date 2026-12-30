@@ -36,6 +36,7 @@ from hermes_cli.plugins_state import _plugin_settings_entry
 
 if TYPE_CHECKING:  # pragma: no cover
     from hermes_cli.plugins import LoadedPlugin, PluginContext
+    from hermes_cli.plugins_discovery import ManifestGate
     from hermes_cli.plugins_ledger import PluginRegistration
 
 logger = logging.getLogger("hermes_cli.plugins")
@@ -640,6 +641,14 @@ def adopt_published_for(plugin_dir: Path) -> None:
 
 
 class PluginLoaderMixin:
+    _installed_manifests: dict[str, PluginManifest] | None
+    if TYPE_CHECKING:
+        # Admission is owned by the manager, shared by discovery and lazy adapters.
+        @staticmethod
+        def _platform_loading_paused() -> bool: ...
+        def _retry_candidates(self, pending: list[str]) -> dict[str, tuple[PluginManifest, ManifestGate]]: ...
+        def _retry_deferred_platform(self, key: str, previous: LoadedPlugin) -> Literal["admit", "withdraw", "pending"]: ...
+
     _plugins: dict[str, LoadedPlugin]
     _registration_order: list[PluginRegistration]
     legacy_notices: LegacyNotices
