@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import threading
+import time
 from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Mapping, Protocol, Required, TypedDict
 
@@ -26,6 +28,45 @@ logger = logging.getLogger(__name__)
 
 # Sentinel for "omit temperature entirely" (Kimi: server manages it)
 OMIT_TEMPERATURE = object()
+
+
+_hostname_reported: dict[str, float] = {}
+_hostname_report_lock = threading.Lock()
+
+
+def _report_hostname_failure(name: str, error_type: str) -> None:
+    """Throttle diagnostics only. Never retain plugin objects, exceptions, URLs or lookup results."""
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
+    # Plugin-defined labels are not necessarily IDs. Never echo URLs or multiline names.
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", name):
+        name = "<unknown>"
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", error_type):
+        error_type = "Exception"
+    with _hostname_report_lock:
+        now = time.monotonic()
+        if now < _hostname_reported.get(name, -math.inf):
+            return
+        # Fixed intervals make insertion order expiry order. Never evict a live
+        # throttle: scanning 129 failing providers would log every one on every pass.
+        _hostname_reported.pop(name, None)
+        if len(_hostname_reported) >= 128:
+            oldest = next(iter(_hostname_reported))
+            if now < _hostname_reported[oldest]:
+                return
+            del _hostname_reported[oldest]
+        _hostname_reported[name] = now + 60
+    logger.debug("Hostname lookup for %s failed (%s)", name, error_type)
+
+
+def inferred_hostname(profile: ProviderProfile) -> str:
+    """A failed plugin hook contributes no host, without masking other providers."""
+    try:
+        host = profile.get_hostname()
+    except Exception as exc:  # health: allow BLE001 -- plugin exceptions may embed credentials; never log their traceback
+        _report_hostname_failure(profile.name, type(exc).__name__)
+        return ""
+    return host if isinstance(host, str) else ""
 
 
 def check_default_timeouts(**timeouts: float | None) -> None:
@@ -480,7 +521,11 @@ class ProviderProfile:
             return self.hostname
         if self.base_url:
             from urllib.parse import urlparse
-            return urlparse(self.base_url).hostname or ""
+            try:
+                return urlparse(self.base_url).hostname or ""
+            except ValueError:
+                # A malformed plugin URL contributes no host, but other profiles still apply.
+                return ""
         return ""
 
     def prepare_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -41,18 +41,6 @@ from session_rules.turns import _IMAGE_PART_TYPES
 
 logger = logging.getLogger(__name__)
 
-# Snapshot for callers inspecting this constant; prefix routing queries the registry live.
-try:
-    from providers import list_providers as _list_providers
-except Exception:
-    def _list_providers():
-        return []
-
-_PROVIDER_PREFIXES: frozenset[str] = frozenset(
-    value.lower()
-    for profile in _list_providers()
-    for value in (profile.name, *profile.aliases)
-)
 _OLLAMA_TAG_PATTERN = re.compile(r"^(\d+\.?\d*b|latest|stable|q\d|fp?\d|instruct|chat|coder|vision|text)", re.IGNORECASE)
 # Tailscale CGNAT (RFC 6598): `ipaddress.is_private` excludes it, yet Ollama
 # reached over Tailscale must count as local (timeout auto-bumps).
@@ -466,28 +454,19 @@ _URL_TO_PROVIDER: dict[str, str] = {
     "ollama.com": "ollama-cloud",
 }
 
-# Auto-extend with provider-profile hostnames not already mapped.
-try:
-    for _pp in _list_providers():
-        _host = _pp.get_hostname()
-        if _host and _host not in _URL_TO_PROVIDER:
-            _URL_TO_PROVIDER[_host] = _pp.name
-except Exception:
-    pass
 
-
-def _infer_provider_from_url(base_url: str, *, metadata: bool = True) -> Optional[str]:
-    """Provider name for a base URL; opt out of catalog-only claims for inference routing."""
+def _infer_provider_from_url(base_url: str, *, metadata: bool = True, pricing: bool = False) -> Optional[str]:
+    """Catalog claims are optional for routing. Pricing requires stronger evidence than routing."""
     host = base_url_hostname(base_url)
     if not host:
         return None
-    from providers import profile_for_host
-    if (profile := profile_for_host(base_url, metadata=metadata)) is not None:  # profile claims beat table rows
-        return profile.name
-    for domain, provider in _URL_TO_PROVIDER.items():
-        if base_url_host_matches(host, domain):
-            return provider
-    return "vertex" if host.endswith("-aiplatform.googleapis.com") else None
+    from providers import profile_for_host, resolve_host_claim
+
+    profile = profile_for_host(base_url, metadata=metadata)
+    name = resolve_host_claim(host, profile, _URL_TO_PROVIDER, pricing=pricing)
+    if name is None and not pricing and host.endswith("-aiplatform.googleapis.com"):
+        return "vertex"
+    return name
 
 
 def _strip_openrouter_routing_variant(

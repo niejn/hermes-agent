@@ -566,18 +566,86 @@ def test_custom_provider_pricing_rejects_lookalike_upstream_hosts(monkeypatch, b
     ) == {}
 
 
-def test_custom_provider_alias_uses_proven_canonical_upstream(monkeypatch):
-    """A Vercel-named row on the real AI Gateway uses its canonical pricing cache."""
+@pytest.mark.parametrize(("canonical", "url"), [
+    ("ai-gateway", "https://ai-gateway.vercel.sh/v1"),
+    ("deepinfra", "https://api.deepinfra.com/v1/openai"),
+    ("kilocode", "https://api.kilo.ai/api/gateway"),
+])
+def test_custom_provider_alias_uses_proven_canonical_upstream(monkeypatch, canonical, url):
+    """A custom alias on a known endpoint uses the upstream provider's pricing cache."""
     expected = {"vendor/model": {"prompt": "0.000001", "completion": "0.000002"}}
-    monkeypatch.setattr(models_pricing, "_cached_only_pricing", lambda provider: expected if provider == "ai-gateway" else {})
+    monkeypatch.setattr(models_pricing, "_cached_only_pricing", lambda provider: expected if provider == canonical else {})
 
     assert models_pricing.get_pricing_for_provider(
-        "custom:vercel", base_url="https://ai-gateway.vercel.sh/v1", cached_only=True
+        "custom:alias", base_url=url, cached_only=True
     ) == expected
     assert (
-        models_pricing.pricing_cache_scope("custom:vercel", base_url="https://ai-gateway.vercel.sh/v1")
-        == models_pricing.pricing_cache_scope("ai-gateway")
+        models_pricing.pricing_cache_scope("custom:alias", base_url=url)
+        == models_pricing.pricing_cache_scope(canonical)
     )
+
+
+def test_malformed_provider_base_url_preserves_exact_host_claims(monkeypatch):
+    import providers
+    from providers.base import ProviderProfile
+
+    profile = ProviderProfile(name="broken", base_url="https://[invalid", hostnames=("claimed.example",))
+    monkeypatch.setattr(providers, "list_providers", lambda: [profile])
+    monkeypatch.setattr(providers, "get_provider_profile", lambda name: profile if name == profile.name else None)
+
+    resolve = models_pricing.resolve_pricing_provider
+    assert resolve("custom:alias", base_url="https://claimed.example/v1") == "broken"
+    assert resolve("custom:alias", base_url="https://proxy.claimed.example/v1") == ""
+
+
+def test_failing_hostname_hook_preserves_exact_pricing_claims(monkeypatch):
+    import providers
+    from providers.base import ProviderProfile
+
+    calls = []
+
+    class BrokenProfile(ProviderProfile):
+        def get_hostname(self) -> str:
+            calls.append(self.name)
+            raise RuntimeError("plugin configuration unavailable")
+
+    profile = BrokenProfile(name="broken", hostnames=("explicit.example",), metadata_hostnames=("catalog.example",))
+    monkeypatch.setattr(providers, "list_providers", lambda: [profile])
+    monkeypatch.setattr(providers, "get_provider_profile", lambda name: profile if name == profile.name else None)
+
+    resolve = models_pricing.resolve_pricing_provider
+    assert resolve("custom:alias", base_url="https://explicit.example/v1") == "broken"
+    assert resolve("custom:alias", base_url="https://catalog.example/v1") == "broken"
+    assert not calls
+    assert resolve("custom:alias", base_url="https://proxy.explicit.example/v1") == ""
+
+
+def test_pricing_uses_one_hostname_observation_per_lookup(monkeypatch):
+    import providers
+    from providers.base import ProviderProfile
+
+    observed = []
+
+    class RotatingProfile(ProviderProfile):
+        def get_hostname(self) -> str:
+            host = f"endpoint-{len(observed)}.example"
+            observed.append(host)
+            return host
+
+    profile = RotatingProfile(name="rotating")
+    monkeypatch.setattr(providers, "list_providers", lambda: [profile])
+    monkeypatch.setattr(providers, "get_provider_profile", lambda name: profile if name == profile.name else None)
+
+    resolve = models_pricing.resolve_pricing_provider
+    assert resolve("custom:alias", base_url="https://endpoint-0.example/v1") == "rotating"
+    assert resolve("custom:alias", base_url="https://endpoint-1.example/v1") == "rotating"
+    assert resolve("custom:alias", base_url="https://proxy.endpoint-2.example/v1") == ""
+    assert observed == ["endpoint-0.example", "endpoint-1.example", "endpoint-2.example"]
+
+
+def test_custom_alias_requires_exact_profile_base_hostname():
+    for host in ("proxy.ai-gateway.vercel.sh", "ai-gateway.vercel.sh.example.org"):
+        assert models_pricing.resolve_pricing_provider("custom:vercel", base_url=f"https://{host}/v1") == ""
 
 
 def test_apply_pricing_uses_custom_row_endpoint_identity(monkeypatch):

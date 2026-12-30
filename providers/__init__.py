@@ -52,7 +52,7 @@ from typing import Any
 from hermes_cli.plugin_sdk import publish_profiles
 from hermes_cli.plugins import get_bundled_plugins_dir
 from home_retirement import on_retire
-from providers.base import ProviderProfile
+from providers.base import ProviderProfile, inferred_hostname
 from providers.model import ApiEndpoint, ExternalProcess, ModelProvider
 
 logger = logging.getLogger(__name__)
@@ -367,9 +367,10 @@ def bound_registry_key() -> tuple[str, int]:
     return key, _REGISTRY_GENERATION
 
 
-def _host_claims(host: str, claimed: str) -> bool:
+def _host_claims(host: str, claimed: str, *, exact: bool = False) -> bool:
+    """Normalize declared and inferred hostnames alike, even when pricing disallows subdomains."""
     claimed = str(claimed or "").strip().lower().rstrip(".")
-    return bool(claimed) and (host == claimed or host.endswith("." + claimed))
+    return bool(claimed) and (host == claimed or (not exact and host.endswith("." + claimed)))
 
 
 def profile_for_host(url: str, *, metadata: bool = False) -> ProviderProfile | None:
@@ -401,6 +402,32 @@ def profile_for_host(url: str, *, metadata: bool = False) -> ProviderProfile | N
             break
     _HOST_PROFILE_MEMO[memo_key] = (token, found)
     return found
+
+
+def resolve_host_claim(host: str, profile: ProviderProfile | None, known_hosts: Mapping[str, str], *,
+                       pricing: bool) -> str | None:
+    """Resolve a normalized host against one observation of each plugin's dynamic hostname.
+
+    Profile claims take precedence over static mappings. Only static mappings allow subdomains
+    for pricing; a routing match that cannot prove pricing must not fall through to another owner.
+    """
+    if profile is not None:
+        if not pricing or any(_host_claims(host, claim, exact=True)
+                              for claim in (*profile.hostnames, *profile.metadata_hostnames)):
+            return profile.name
+        if any(owner == profile.name and _host_claims(host, domain) for domain, owner in known_hosts.items()):
+            return profile.name
+        return profile.name if _host_claims(host, inferred_hostname(profile), exact=True) else None
+
+    for domain, owner in known_hosts.items():
+        if _host_claims(host, domain):
+            return owner
+    # Resolve against the currently bound home, never a previous lookup's profile or hostname.
+    for candidate in list_providers():
+        domain = inferred_hostname(candidate)
+        if _host_claims(host, domain):
+            return candidate.name if not pricing or _host_claims(host, domain, exact=True) else None
+    return None
 
 
 def list_providers() -> list[ProviderProfile]:
@@ -466,6 +493,13 @@ def _home_layer(*, force_stamp_check: bool = False) -> _HomeLayer:
     return layer
 
 
+def has_active_provider_plugins(key: str) -> bool:
+    """Whether a watch tick needs to check provider code for this canonical home key."""
+    with _HOME_LAYERS_LOCK:
+        layer = _HOME_LAYERS.get(key)
+        return layer is not None and bool(layer.trees or layer.errors)
+
+
 def refresh_bound_home() -> None:
     """Re-scan the bound home's plugin dirs now and forget its remembered misses: a plugin was just
     installed or updated there, and the periodic check (or a name's miss back-off) would hide it for up
@@ -523,7 +557,13 @@ def _refresh_home_layer(layer: _HomeLayer, home: Path | None, key: str, *, force
         layer.gates = None  # populated only for homes with provider plugins
         if os.path.normcase(os.path.realpath(home)) != key:
             return False
-        _scan_home_layer(layer, key)
+        try:
+            _scan_home_layer(layer, key, rescan=rescan)
+        except _PendingPublication as error:
+            logger.debug("Deferring provider discovery: %s", error)
+            layer.stamps = ()  # retry even when a rollback restores the directory stamps
+            layer.stamp_checked_at = now
+            return True
         layer.misses.clear()
         # A stamp still inside its mtime tick may not move for an install landing in that same
         # tick, which would hide the plugin until some later change: keep it unremembered so the
@@ -645,7 +685,30 @@ def _declares_model_provider_kind(plugin_dir: Path) -> bool:
     return _manifest_field(plugin_dir, "kind", recover=False) == "model-provider"
 
 
-def _scan_home_layer(layer: _HomeLayer, key: str) -> None:
+class _PendingPublication(RuntimeError):
+    """The install may still be rolled back. Keep the last committed provider layer."""
+
+
+@dataclass
+class _ProviderScan:
+    home: Path
+    verify: bool
+    versions: dict[str, tuple[int, str]] | None = None
+
+    def check(self) -> None:
+        # Import installer code only for a real user provider, never for bundled or empty homes.
+        from hermes_cli.plugins_revision import publication_versions
+
+        try:
+            versions = publication_versions(self.home)
+        except (OSError, ValueError) as error:
+            raise _PendingPublication(str(error)) from error
+        if self.versions is not None and self.versions != versions:
+            raise _PendingPublication("Plugin installation changed during provider discovery")
+        self.versions = versions
+
+
+def _scan_home_layer(layer: _HomeLayer, key: str, *, rescan: bool = False) -> None:
     """Import the bound home's not-yet-imported provider plugins into *layer*.
 
     ``$HERMES_HOME/plugins/model-providers/<name>/`` first, then plugins cloned flat by
@@ -654,11 +717,15 @@ def _scan_home_layer(layer: _HomeLayer, key: str) -> None:
     lists under ``provides_model_providers``. Per-home module names let two profiles carry the same plugin
     without aliasing each other's registrations. A package this scan no longer loads is disposed of.
     """
+    previous = getattr(_SCANNING_HOME, "scan", None)
+    _SCANNING_HOME.scan = scan = _ProviderScan(Path(key), rescan)
     token = _REGISTRATION_TARGET.set(layer)
     _SCANNING_HOME.depth = getattr(_SCANNING_HOME, "depth", 0) + 1
     live: dict[str, Path] = {}
     incomplete: dict[str, Path] = {}
     try:
+        if layer.trees:
+            scan.check()
         user_dir = _user_plugins_dir()
         if user_dir is not None:
             for child in sorted(user_dir.iterdir()):
@@ -677,9 +744,11 @@ def _scan_home_layer(layer: _HomeLayer, key: str) -> None:
         # A half-written update is no removal: like a failed import, the previous version keeps serving.
         kept = {base for base, path in incomplete.items() if _same_package(layer.packages.get(base), path)}
         for base_name in layer.packages.keys() - live.keys() - kept:
+            scan.check()
             _dispose_package(layer, base_name)
         layer.incomplete = {base: path for base, path in incomplete.items() if base not in live}
     finally:
+        _SCANNING_HOME.scan = previous
         _REGISTRATION_TARGET.reset(token)
         _SCANNING_HOME.depth -= 1
 
@@ -847,20 +916,22 @@ def _import_user_plugin_dir(plugin_dir: Path, source: str, module_name: str) -> 
 
 
 def _import_user_module(plugin_dir: Path, source: str, module_name: str,
-                        code_dir: Callable[[], Path] | None = None) -> None:
+                        code_dir: Callable[[], Path] | None = None, *,
+                        config: Mapping[str, Any] | None = None, archive=None) -> None:
     """*code_dir*: makes the dir in-process code is imported from (a frozen copy of *plugin_dir*), default the
     dir. Called only on the in-process path: the plugin host reads *plugin_dir*."""
     from hermes_cli.config import load_config_readonly
     from hermes_cli.plugin_isolation import ISOLATION_HOST, isolation_mode
-    config = load_config_readonly() or {}  # one read decides this load, refusal included
+    if config is None:
+        config = load_config_readonly() or {}  # one read decides this load, refusal included
     if isolation_mode(config) == ISOLATION_HOST:  # the plugin's code runs in the plugin host
-        _import_hosted_plugin_dir(plugin_dir, source, module_name, config=config)
+        _import_hosted_plugin_dir(plugin_dir, source, module_name, config=config, archive=archive)
     else:
         _exec_plugin_module(code_dir() if code_dir else plugin_dir, source, module_name, plugin_dir)
 
 
 def _import_hosted_plugin_dir(plugin_dir: Path, source: str, module_name: str, *,
-                              config: Mapping[str, Any]) -> None:
+                              config: Mapping[str, Any], archive=None) -> None:
     """Register a plugin's profiles as plugin-host proxies. A profile that cannot cross the host
     boundary (e.g. it overrides ``create_client``) is refused with a stated reason, recorded as the
     dir's load error, while its hosted siblings keep loading: the same refusal the pip entry-point
@@ -874,7 +945,7 @@ def _import_hosted_plugin_dir(plugin_dir: Path, source: str, module_name: str, *
         return  # already imported into this home's layer
     _current_source = source
     try:
-        hosted, in_process = load_hosted_profiles(plugin_dir, module_name)
+        hosted, in_process = load_hosted_profiles(plugin_dir, module_name, archive=archive)
         for profile in hosted:
             register_provider(profile)
     except Exception as exc:  # health: allow BLE001 -- plugin load boundary (moved from _import_plugin_dir): one broken plugin never breaks discovery

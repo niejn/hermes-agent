@@ -270,10 +270,15 @@ def validate_config_schema(plugin_id: str, schema: Mapping, settings: Mapping) -
     return warnings
 
 
-def resolve_plugin_load_order(manifests: Mapping[str, PluginManifest]) -> list[str]:
+def resolve_plugin_load_order(
+    manifests: Mapping[str, PluginManifest],
+    *,
+    satisfied: Optional[Mapping[str, PluginManifest]] = None,
+) -> list[str]:
     """Return plugin keys in dependency order: B before A when A requires B; alphabetical ties. A cycle warns
     and falls back to alphabetical order for all; a missing dependency warns once but never removes the
-    dependent plugin (loads never hard-fail on advisory deps).
+    dependent plugin (loads never hard-fail on advisory deps). *satisfied* names already-loaded plugins
+    whose presence satisfies ``requires_plugins`` without adding their edges or cycles to this graph.
 
     See #64165.
     """
@@ -283,6 +288,12 @@ def resolve_plugin_load_order(manifests: Mapping[str, PluginManifest]) -> list[s
     for k in keys:
         if manifests[k].name:
             by_name.setdefault(manifests[k].name, k)
+    satisfied_ids: set[str] = set()
+    if satisfied:
+        for k, m in satisfied.items():
+            satisfied_ids.add(k)
+            if m.name:
+                satisfied_ids.add(m.name)
     edges: dict[str, set[str]] = {k: set() for k in keys}
     for k in keys:
         for dep in manifests[k].requires_plugins:
@@ -291,6 +302,8 @@ def resolve_plugin_load_order(manifests: Mapping[str, PluginManifest]) -> list[s
                 continue
             resolved = dep_id if dep_id in manifests else by_name.get(dep_id)
             if resolved is None:
+                if dep_id in satisfied_ids:
+                    continue
                 logger.warning(
                     "Plugin %s requires plugin '%s' which is not enabled/"
                     "installed; loading anyway (probe availability at runtime "
@@ -599,7 +612,8 @@ def portable_plugin_manifest(child: Path, source: str, prefix: str) -> PluginMan
     )
 
 
-def _manifest_kind(data: Mapping, key: str, plugin_dir: Path) -> str:
+def _manifest_kind(data: Mapping, key: str, plugin_dir: Path, *,
+                   frozen: Mapping[Path, bytes] | None = None) -> str:
     """Normalize ``kind``; undeclared memory/model providers are auto-detected from ``__init__.py`` so they
     route to their own discovery instead of the general manager."""
     raw_kind = data.get("kind", "standalone")
@@ -611,9 +625,10 @@ def _manifest_kind(data: Mapping, key: str, plugin_dir: Path) -> str:
         )
         kind = "standalone"
     init_file = plugin_dir / "__init__.py"
-    if kind == "standalone" and "kind" not in data and init_file.exists():
+    if kind == "standalone" and "kind" not in data and (frozen is not None or init_file.exists()):
         with suppress(Exception):
-            source_text = init_file.read_text(errors="replace", encoding="utf-8-sig")[:8192]
+            source_text = (init_file.read_text(errors="replace", encoding="utf-8-sig") if frozen is None
+                           else frozen[Path("__init__.py")].decode("utf-8-sig", errors="replace"))[:8192]
             detected = _detect_kind_from_source(source_text)
             if detected:
                 kind = detected
@@ -665,14 +680,15 @@ def package_manifest_version(package_dir: Path) -> str:
 
 
 def parse_manifest_file(
-    manifest_file: Path, plugin_dir: Path, source: str, prefix: str
+    manifest_file: Path, plugin_dir: Path, source: str, prefix: str, *, frozen: Mapping[Path, bytes] | None = None,
 ) -> Optional[PluginManifest]:
     """Parse one ``plugin.yaml`` into a :class:`PluginManifest`; ``None`` (warned) on failure."""
     try:
         if yaml is None:
             logger.warning("ruamel.yaml not installed – cannot load %s", manifest_file)
             return None
-        text = read_regular_text(manifest_file)
+        text = (read_regular_text(manifest_file) if frozen is None else
+                frozen[Path(manifest_file.name)].decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n"))
         data = parsed_manifest(text) or {}
         if not isinstance(data, Mapping):
             logger.warning("Failed to parse %s: top level must be a mapping, got %s (#14066)",
@@ -680,7 +696,7 @@ def parse_manifest_file(
             return None
         name = data.get("name", plugin_dir.name)
         key = tree_key(prefix, plugin_dir.name, name)
-        kind = _manifest_kind(data, key, plugin_dir)
+        kind = _manifest_kind(data, key, plugin_dir, frozen=frozen)
         logger.debug(
             "Parsed manifest: key=%s name=%s kind=%s source=%s path=%s", key, name, kind, source, plugin_dir)
         provides_locales, locale_metadata = parse_provides_locales(data.get("provides_locales"), key)
