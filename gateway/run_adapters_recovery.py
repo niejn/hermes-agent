@@ -918,16 +918,18 @@ class GatewaySecondaryReconnectMixin:
 
         Reconnect paths pass this attempt's ``requirements_met`` probe: ``False`` (e.g. a slow ``node
         --version``) keeps a credentialed platform queued instead of evicting it (#166243). Startup
-        passes ``None`` (it relies on reconcile's ``BuildPrint.ready``). Otherwise only an unregistered
-        plugin with a bot credential can heal; builtins, registered plugins returning None with met
-        requirements, and empty credentials need a config change (#5196)."""
+        passes ``None`` (it relies on reconcile's ``BuildPrint.ready``). Otherwise only a plugin with a bot
+        credential that is unregistered, or still pending (no loader slot was free), can heal; builtins,
+        registered plugins returning None with met requirements, and empty credentials need a config
+        change (#5196)."""
         from gateway.platform_registry import platform_registry
         from gateway.run import _BUILTIN_ADAPTERS, _platform_has_bot_credential
         if not _platform_has_bot_credential(platform, platform_config):
             return False
+        name = str(platform.value)
         return requirements_met is False or (
             platform not in _BUILTIN_ADAPTERS
-            and not platform_registry.is_registered(str(platform.value))
+            and (not platform_registry.is_registered(name) or name in platform_registry.pending_names())
         )
 
     async def _create_adapter_off_loop_deps(

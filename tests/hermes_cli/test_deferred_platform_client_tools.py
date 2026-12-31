@@ -544,6 +544,16 @@ class TestDeferredPlatformToolPreregistration:
         assert probe.adapter_imports == 1
         assert mgr._plugins["platforms/probeplat"].enabled
 
+    def test_gateway_keeps_a_platform_refused_for_capacity_queued(self, capacity_deferred_adapter, monkeypatch):
+        """The refused lookup leaves the platform registered but pending: only a retry can build it."""
+        import gateway.run as gateway_run
+        from gateway.config import Platform
+        from gateway.run_adapters_recovery import GatewaySecondaryReconnectMixin
+
+        monkeypatch.setattr(gateway_run, "_platform_has_bot_credential", lambda *_: True)
+        platform = Platform("probeplat")
+        assert GatewaySecondaryReconnectMixin._adapter_may_heal(None, platform, None)
+
     @pytest.mark.parametrize("change", ["incompatible", "disabled", "removed"])
     def test_capacity_retry_rechecks_deferred_adapter(self, capacity_deferred_adapter, probe, change):
         from gateway.platform_registry import platform_registry
