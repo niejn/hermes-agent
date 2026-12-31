@@ -53,7 +53,8 @@ from hermes_cli.plugins_discovery import (
 )
 from hermes_cli.plugins_loader import (
     DiscoveryLock, PluginHomeMoved, PluginLoaderMixin, _BARE_MODULE_SCOPE, _MODULE_NAMESPACE_LOCK, _NS_PARENT, _evict_modules,
-    _plugin_home_scope, _serialized_replacement, evict_home_modules, hermes_fit_error, in_plugin_load_worker,
+    _plugin_home_scope, _serialized_replacement, evict_home_modules, hermes_fit_error, in_abandoned_plugin_load,
+    in_plugin_load_worker,
 )
 from hermes_cli.plugins_revision import plugin_revision
 from hermes_cli.plugins_dispatch import (
@@ -504,9 +505,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         changes / new bundled backends become visible in long-lived sessions."""
         from agent.safe_worker_policy import safe_worker_enabled
 
-        if safe_worker_enabled() or plugin_discovery_suppressed():
+        if safe_worker_enabled() or plugin_discovery_suppressed() or in_abandoned_plugin_load():
             # Safe workers never discover; a config-only read of a profile this process must not
-            # load plugins for is suppressed too.
+            # load plugins for is suppressed too. A timed-out load would fail every plugin it swept.
             return
         if self._discovered and not force and in_plugin_load_worker():
             # A plugin whose register() re-enters discovery (importing model_tools does) runs on a
@@ -540,7 +541,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
     @staticmethod
     def _platform_loading_paused() -> bool:
         from agent.safe_worker_policy import safe_worker_enabled
-        return env_var_enabled("HERMES_SAFE_MODE") or safe_worker_enabled() or plugin_discovery_suppressed()
+        return (env_var_enabled("HERMES_SAFE_MODE") or safe_worker_enabled() or plugin_discovery_suppressed()
+                or in_abandoned_plugin_load())
 
     def _retry_deferred_platform(self, key: str, previous: LoadedPlugin) -> Literal["admit", "withdraw", "pending"]:
         """Only an unchanged, still-admitted adapter can consume the existing in-flight lease."""

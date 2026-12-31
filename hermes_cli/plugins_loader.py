@@ -170,6 +170,12 @@ def in_plugin_load_worker() -> bool:
     return _active_load() is not None
 
 
+def in_abandoned_plugin_load() -> bool:
+    """True in a load whose deadline expired. It may not start loads, and must not spend another plugin's."""
+    scope = _IN_PLUGIN_LOAD.get()
+    return scope is not None and scope.state == "abandoned"
+
+
 def in_plugin_discovery() -> bool:
     """Discovery owners and workers joined by those owners cannot wait for a YAML writer."""
     # By thread as well: a plugin host builds its base context from an empty one, which hides _IN_PLUGIN_LOAD.

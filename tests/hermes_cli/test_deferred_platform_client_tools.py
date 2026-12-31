@@ -505,6 +505,45 @@ class TestDeferredPlatformToolPreregistration:
         assert probe.adapter_imports == probe.package_execs == probe.tools_execs == 1
         assert mgr._plugins["platforms/probeplat"].enabled
 
+    @pytest.mark.parametrize("late_call", ["lookup", "forced discovery"])
+    def test_a_timed_out_register_leaves_other_platforms_loadable(self, bundled_adapter, probe, monkeypatch, late_call):
+        """An abandoned load may not start loads, but refusing it must not record a healthy platform as failed."""
+        from gateway.platform_registry import platform_registry
+        from hermes_cli import plugins_loader
+        from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+        home, _ = bundled_adapter
+        other = home / "plugins" / "other"
+        other.mkdir(parents=True)
+        (other / "plugin.yaml").write_text("name: other\nversion: 1.0.0\n", encoding="utf-8")
+        (other / "__init__.py").write_text("def register(ctx):\n    pass\n", encoding="utf-8")
+        (home / "config.yaml").write_text("plugins:\n  enabled: [other]\n", encoding="utf-8")
+        mgr = PluginManager()
+        mgr.discover_and_load()
+        release, returned = threading.Event(), threading.Event()
+
+        def register():
+            assert release.wait(10)
+            try:
+                if late_call == "lookup":
+                    platform_registry.get("probeplat")
+                else:
+                    mgr.discover_and_load(force=True)
+            finally:
+                returned.set()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(plugins_loader, "_resolve_plugin_load_timeout", lambda: 0.05)
+            with pytest.raises(plugins_loader.PluginLoadTimeout):
+                plugins_loader.run_with_load_deadline("slow", PluginContext(PluginManifest(name="slow"), mgr), register)
+        release.set()
+        assert returned.wait(10)
+        assert probe.adapter_imports == 0 and not mgr.failed_loads()
+        assert mgr._plugins["other"].enabled
+        platform_registry.get("probeplat")
+        assert probe.adapter_imports == 1
+        assert mgr._plugins["platforms/probeplat"].enabled
+
     @pytest.mark.parametrize("change", ["incompatible", "disabled", "removed"])
     def test_capacity_retry_rechecks_deferred_adapter(self, capacity_deferred_adapter, probe, change):
         from gateway.platform_registry import platform_registry
